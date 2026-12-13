@@ -309,7 +309,8 @@ const TWLEV = 3             # number of factor tables of W_N^t
 const KA_MAX_PRIME = 31
 
 # Radices of a chain of length n: the power-of-two part as radix-R codelets and one remainder
-# (first), then the odd part: pairs of 3 as 9, other primes (≤ KA_MAX_PRIME) alone.
+# (first), then the odd part: pairs of 3 as 9 (`nine`, else each 3 alone), other primes
+# (≤ KA_MAX_PRIME) alone.
 # `balanced` (the fused Bluestein and Rader kernels, many lines): for lengths that are not a
 # power of two the fewest stages of radices ≤ 16 (a larger prime factor alone), of these the
 # one with the smallest largest radix, in decreasing order. Few, even stages need few rounds of
@@ -317,7 +318,18 @@ const KA_MAX_PRIME = 31
 # [16, 9, 7] 215/250, [8, 2, 9, 7] 249/310; 100 as [10, 10] 83/83, [4, 5, 5] 99/73). Plain
 # passes keep the many small stages: a single line of 1500 (r2c 3000) runs in one workgroup,
 # where [4, 3, 5, 5, 5] has 300 threads and [15, 10, 10] 100 (41 against 58 µs).
-local_radices(n, balanced = false, rmax = 16) = balanced && !ispow2(n) ? balanced_radices(n) : chain_radices(n, min(lradix(n), rmax))
+# rmax < 8 (GENERIC_RMAX, the types of several words): no radix 9, and radix 2 for the power-of-two
+# part of 5-smooth lengths with a factor 5 and a power-of-two part ≥ 8 (the radix 5 sets the
+# threads of the pass). Measured per pass length (5-smooth 16 to 1024, contiguous and strided
+# lines, Float32x2 and Float32x3) and on held-out sizes, where a factor 7 kept radix 4 (1792×500:
+# 1.12 and 1.38 times the time with radix 2); see the design decisions.
+function local_radices(n, balanced = false, rmax = 16)
+  balanced && !ispow2(n) && return balanced_radices(n)
+  rmax >= 8 && return chain_radices(n, min(lradix(n), rmax))
+  o = n >> trailing_zeros(n); m = o
+  for p in (3, 5); while m % p == 0; m ÷= p; end; end
+  chain_radices(n, m == 1 && o % 5 == 0 && n ÷ o >= 8 ? 2 : rmax; nine = false)
+end
 
 function balanced_radices(n)
   f, rest = FFTL.factorize(n, KA_MAX_PRIME)
@@ -342,14 +354,14 @@ function balanced_radices(n)
   best
 end
 
-function chain_radices(n, R = lradix(n))
+function chain_radices(n, R = lradix(n); nine = true)
   r = Int[]; m = n >> trailing_zeros(n); p2 = n ÷ m
   while p2 >= R; push!(r, R); p2 ÷= R; end
   p2 > 1 && push!(r, p2)
   f, rest = FFTL.factorize(m, KA_MAX_PRIME)
   @assert rest == 1 "prime factor > $(KA_MAX_PRIME)"
   e3 = get(f, 3, 0)
-  append!(r, fill(9, e3 ÷ 2)); isodd(e3) && push!(r, 3)
+  nine ? (append!(r, fill(9, e3 ÷ 2)); isodd(e3) && push!(r, 3)) : append!(r, fill(3, e3))
   for p in sort!(collect(keys(f))); p == 3 || append!(r, fill(p, f[p])); end
   r
 end
@@ -1453,7 +1465,11 @@ function KAPlan(backend, ::Type{T}, dims::NTuple{D,Int}, σ; region = 1:D, radic
     L = sp.E * (sp.M ÷ sp.R) * sizeof(Complex{T}); S = sp.E * sp.s * sizeof(Complex{T})
     max(L, S) >= 256 << 10 && min(L, S) >= 32 << 10
   end
-  padded = [pad > 0 && specs[i].dst in (:a, :b) && (bigstride(specs[i]) || bigstride(specs[i+1])) for i in 1:length(specs)-1]
+  # Kernels with ragged lanes (fused Bluestein, Rader) address the plain layout only: the arrays
+  # next to them stay unpadded (Float32 400×113×139 on an M4 Max asserted here before).
+  ragged(sp) = get(sp, :ragged, false)
+  padded = [pad > 0 && specs[i].dst in (:a, :b) && !ragged(specs[i]) && !ragged(specs[i+1]) &&
+            (bigstride(specs[i]) || bigstride(specs[i+1])) for i in 1:length(specs)-1]
   push!(padded, false)
   lay(p) = p ? (dims[1], pad) : (1, 0)
   # y holds intermediate results too, where they are complex values of the plain layout: going

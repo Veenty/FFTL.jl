@@ -7,9 +7,13 @@
   isbits type of the generic path (not `Float16`) that converts from `BigFloat`. Double-word types
   such as MultiFloats.jl's `Float32x2` give about 48 bits on GPUs without `Float64`. Their twiddle
   tables and kernel constants are computed beyond `Float64`, so the error is that of the type
-  (`Float32x3`: about 2e-22); their local chains use radices up to 4, their passes fit the
-  workgroup memory of larger values, and lengths that take Rader's algorithm in `Float32` take
-  Bluestein's. `Float32` and `Float64` plans are unchanged.
+  (`Float32x3`: about 2e-22); their local chains use radices up to 4 and no radix 9 (radix 2
+  for 5-smooth lengths with a factor 5), their passes fit the workgroup memory of larger values,
+  and lengths that take Rader's algorithm in `Float32` take Bluestein's. `Float32` and `Float64`
+  plans are unchanged.
+- Fixed: GPU plans of large arrays (padded intermediate arrays, on Apple GPUs from about 40 MB)
+  with a dimension that runs Bluestein's algorithm in one kernel failed with an `AssertionError`
+  (`Float32` 400×113×139 on an M4 Max).
 
 ## 0.3.5
 

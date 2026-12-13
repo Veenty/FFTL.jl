@@ -746,7 +746,9 @@ the isbits floating-point types of the generic CPU path (`FFTL.generic_float`, s
   entry. `BigFloat` values are computed in one precision scope per table and codelet, of
   `precision(T) + 64` bits, at least 256.
 - **Local radices up to 4** for the power-of-two part of the chains (`GENERIC_RMAX`, carried in
-  the plan's `Limits` as `rmax`, from which the kernels and their twiddle tables take it).
+  the plan's `Limits` as `rmax`, from which the kernels and their twiddle tables take it), **no
+  radix 9** (each factor 3 alone), and **radix 2** for the power-of-two part of 5-smooth lengths
+  with a factor 5 and a power-of-two part of at least 8 (`local_radices`).
 - **Pass rules within the workgroup memory of the type.** The Apple and generic pass rules take
   a pass of up to 2048 (lengths up to 2²¹) or 1024 points only where that many values fit a
   workgroup; values of more than 16 bytes (`Float32x3`: 24, 1365 per 32 KB) fit fewer.
@@ -829,19 +831,59 @@ Radix 4 is slower than 16 in two cases, outside their A/A band: 104 (1.05 in `Fl
 in `Float32x3`) and 139×117×156 (1.04 c2c, 1.03 r2c in `Float32x2`). Radix 8 had neither, and
 was slower than radix 4 wherever the chains differ. The errors are the same under all caps.
 
+**Radix 9 and radix 2.** In a pass the largest radix sets the threads (``W = ⌈G R / r_{max}⌉``),
+and a stage of a smaller radix runs several rounds of butterflies per thread. Single passes of
+every 5-smooth length from 16 to 1024 (one pass along contiguous and along strided lines, about
+2²¹ `Float32x2` or 2²⁰ `Float32x3` values, two interleaved rounds, the faster round) under four
+chains: the rule above (radix 4, radix 9), radix 2, and each without radix 9; 304 cases.
+Without radix 9 the passes take 0.89 (`Float32x2`) and 0.77 (`Float32x3`) of the time,
+geometric mean, down to 0.31 (81) and 0.34 (576 strided). Radix 9 was faster beyond the noise
+(1.04, for 800, whose chain is the same either way) in two cases: 144 contiguous 1.09 and 324
+strided 1.16, both `Float32x2`. Radix 2 is faster where a factor 5 sets the threads and the
+power-of-two part is at least 8 (160 strided 0.75, 640 0.75–0.78, 480 0.74–0.80; `Float32x3`
+320 strided 0.53) and slower for powers of two and 2ᵏ·3 (768 strided 1.35, 256 1.26). The rule
+(no radix 9; radix 2 for such lengths) takes 0.865 and 0.736 of the time, against 0.851 and
+0.711 for the faster of the two caps per length.
+
+Held-out A/B as above (one process per variant and round, four rounds in random order, A/A for
+both variants), against the plan of the radix-4 rule, on sizes drawn for the purpose: 7-smooth
+grids (3-D edges 16 to 256, 2-D 64 to 2048), 7-smooth lines of 2¹⁰ to 2²¹, and general sizes
+as `bench/harness/make_heldout.jl` draws them. A first draw (seed 20261213) tested radix 2 for
+any odd prime of at least 5; with a factor 7 it was slower (1792×500 1.12 `Float32x2`, 1.38
+`Float32x3`; 112×75×28 1.07, 1.05; 1400 1.05; 19×111×56 1.05): a radix-7 pass keeps radix 4,
+the rule above. A second draw (seed 20261214) tested the rule as it stands; ratio of times,
+geometric mean (range), A/A band of the two controls:
+
+| case | new / radix-4 rule | A/A |
+|---|---|---|
+| `Float32x2` c2c | 0.935 (0.67–1.02) | 0.99–1.01 |
+| `Float32x3` c2c | 0.854 (0.59–1.06) | 0.99–1.03 |
+| `Float32x2` r2c | 0.919 (0.65–1.09) | 0.96–1.02 |
+
+Largest gains: 225³ `Float32x3` 25.4 → 15.1 ms, 1080 0.61–0.67, 17010 0.63–0.80, 252×392
+`Float32x3` 0.63, 54×27×250 0.69–0.79. The one regression outside the A/A band is 306 = 2·9·17
+(1.02 c2c, 1.06 `Float32x3`, 1.09 r2c): its radix 17 sets the threads, and two radix-3 stages
+take more rounds than one radix 9. (1323 = 27·49, also with a larger prime, took 0.72 and 0.65
+without radix 9 in the first draw.) The errors are the same.
+
 **Plan time**, the second plan of a size (tables only, kernels compiled), `Float32` /
 `Float32x2` / `Float32x3`, ms: 128³ 0.1 / 0.2 / 0.2, 4096² 0.4 / 0.2 / 0.3, c2c 2²⁰ 0.2 / 0.4 /
 0.4, r2c 2²² 15 / 162 / 185, c2c 1000003 (Bluestein) 11 / 41 / 67. With one `BigFloat` `cispi`
 per entry (3 µs each) `Float32x2` took 8.1 s for r2c 2²² and 3.9 s for 1000003.
 
-**Speed** against `Float32` with these rules (M4 Max, back-to-back as above, ms): 64³ 0.018 /
-0.062, 128³ 0.125 / 0.599, 256³ 2.39 / 6.70, 160³ 0.348 / 3.78, 2048² 0.372 / 1.38, 4096² 1.79 /
-14.4, 2²⁰ 0.060 / 0.280: `Float32x2` takes 2.8 to 11 times as long.
+**Speed** against `Float32` with these rules (M4 Max, back-to-back as above, two processes;
+`Float32` / `Float32x2` / `Float32x3`, ms): 64³ 0.018 / 0.063 / 0.18, 120³ 0.108 / 0.59 / 1.84,
+128³ 0.130 / 0.54 / 1.71, 160³ 0.36 / 1.46 / 4.11, 180³ 0.82 / 2.42 / 7.9, 256³ 2.43 / 5.04 /
+13.6, 2048² 0.38 / 1.40 / 3.91, 4096² 1.82 / 6.07 / 15.7, 2²⁰ 0.061 / 0.281 / 0.87: `Float32x2`
+takes 2.1 to 5.4 times as long as `Float32`, `Float32x3` 5.6 to 17 times. On the CPU of the same
+machine the `Float64` plans of FFTL on all threads took 0.33, 0.77, 1.02, 2.06, 2.79, 9.1, 2.7,
+11.3 and 0.78 ms: `Float32x2` on the GPU was faster for each size.
 
-**Not done.** Other pass rules for these types (the `Float32` rules, measured on an M1 Max,
-decide the passes; 160³ and 4096², 11 and 8 times the time of `Float32`, are the cases to look
-at). Rader's algorithm for these types (an integer table). CUDA, and types whose arithmetic does
-not compile for a device, are not tested.
+**Not done.** Other pass rules for these types beyond the local radices (the `Float32` rules,
+measured on an M1 Max, decide the passes; per-step timing of 160³ `Float32x2` found nothing
+better than the rule above among other splits, workgroup sizes, thread caps and layouts).
+Balanced chains for lengths with a larger prime (306). Rader's algorithm for these types (an
+integer table). CUDA, and types whose arithmetic does not compile for a device, are not tested.
 
 ## Scope
 ## GPU: padded intermediates from half the system level cache (Apple)

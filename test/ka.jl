@@ -183,6 +183,10 @@ end
   FFTL.plan_ka(be, Float32, size(b), -1; pad = 4) * b
   @test pa * a == ya
   @test relerr(ya, dftn(a, 1:3)) < tol(Float32)
+  # padded layout and a one-kernel Bluestein dimension (ragged lanes, plain layout only): the
+  # arrays next to it stay unpadded
+  c = rand(ComplexF64, 128, 128, 37)
+  @test relerr(FFTL.plan_ka(be, Float64, size(c), -1; pad = 64) * c, FFTL.fft(c)) < tol(Float64)
 end
 
 
@@ -244,6 +248,15 @@ literals(x) = Any[]
   @test KAX.lradix_max(DW) == 4 && KAX.lradix_max(Float32) == KAX.lradix_max(Float64) == 16
   @test maximum(KAX.local_radices(256, false, KAX.lradix_max(DW))) == 4
   @test KAX.local_radices(256) == KAX.local_radices(256, false, 16) == [16, 16]
+  # several-word types: no radix 9; radix 2 for 5-smooth lengths with a 5 and a power-of-two part ≥ 8
+  g = KAX.lradix_max(DW)
+  @test KAX.local_radices(160, false, g) == [2, 2, 2, 2, 2, 5]
+  @test KAX.local_radices(112, false, g) == [4, 4, 7]
+  @test KAX.local_radices(100, false, g) == [4, 5, 5]
+  @test KAX.local_radices(96, false, g) == [4, 4, 2, 3]
+  @test KAX.local_radices(72, false, g) == [4, 2, 3, 3]
+  @test KAX.local_radices(45, false, g) == [3, 3, 5]
+  @test KAX.local_radices(72) == [8, 9] && KAX.local_radices(160) == [16, 2, 5]   # native types unchanged
   @test KAX.ddtables(DW) && !KAX.ddtables(Float64) && !KAX.ddtables(BigFloat)
   # passes within the workgroup memory of larger values (24-byte complex values on 32 KB: 1365)
   l24 = KAX.Limits(1365, 1365, 1024, 48 << 20, 4)

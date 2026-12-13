@@ -126,8 +126,10 @@ yd = p * xd
   ``4 \cdot 10^{-15}`` to ``1.2 \cdot 10^{-14}``, with `Float32x3` about ``2 \cdot 10^{-22}``
   (relative 2-norm, complex, real and real-to-real transforms, on an Apple M4 Max).
 - **Speed.** These types do several `Float32` operations per operation and move more bytes: with
-  `Float32x2` a transform took 2.8 to 11 times as long as in `Float32` (M4 Max, 64³ to 4096² and
-  2²⁰ points). Their local Stockham chains use radices up to 4 (see
+  `Float32x2` a transform took 2.1 to 5.4 times as long as in `Float32`, with `Float32x3` 5.6 to
+  17 times (M4 Max, 64³ to 4096² and 2²⁰ points); there `Float32x2` was faster than the `Float64`
+  transform on the CPU with all threads. Their local Stockham chains use radices up to 4 and no
+  radix 9 (see
   [Design decisions](@ref "GPU: other floating-point element types")).
 - **Plan time.** Comparable to `Float32` for grids; long lines take up to a few tenths of a
   second (r2c of 2²²: 0.16 s).
