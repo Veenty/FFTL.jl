@@ -11,7 +11,8 @@
 
 DFT plan (σ = -1 forward, +1 unnormalised backward) for arrays of size `dims` with element type
 `Complex{T}` on a KernelAbstractions `backend` (Metal, CUDA, ROCm, oneAPI, CPU), along the
-dimensions `region`. Requires `using KernelAbstractions`; with a GPU package loaded,
+dimensions `region`. `T` is `Float32`, `Float64` or another isbits floating-point type other
+than `Float16` (for example a double-word type, computed to its own precision). Requires `using KernelAbstractions`; with a GPU package loaded,
 `FFTL.plan_fft(x)` etc. return these plans for GPU arrays. Apply with `p * x` or `mul!(y, p, x)`
 (`y !== x`); kernels are queued on the backend without synchronization.
 

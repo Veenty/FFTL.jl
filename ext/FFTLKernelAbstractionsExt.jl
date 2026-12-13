@@ -26,10 +26,27 @@ using FFTL, KernelAbstractions, LinearAlgebra
 import AbstractFFTs
 const KA = KernelAbstractions
 
-# Float64 literals of the generated code as T (Metal has no Float64).
+# Float64 literals of the generated code as T (Metal has no Float64), and the BigFloat literals of
+# the codelets of other element types (FFTL.codelet's `exact`).
 retype(ex::Expr, T) = Expr(ex.head, (retype(a, T) for a in ex.args)...)
 retype(x::Float64, T) = T(x)
+retype(x::BigFloat, T) = T(x)
 retype(x, T) = x
+
+# Element types: Float32 and Float64 (FFTL.FFTLFloat), and the other floating-point types of the
+# generic CPU path (FFTL.generic_float), such as double-word types built from Float32 that give
+# more than single precision on GPUs without Float64. For the latter the twiddle tables and the
+# codelet constants are computed in BigFloat of 256 bits (Float64 would limit them to about
+# 1e-16), the local chains use small radices (lradix_max), and CUDA runs them through
+# KernelAbstractions' launches (the raw kernels compute some twiddles on the device in T).
+native(::Type{T}) where {T} = T <: FFTL.FFTLFloat
+check_eltype(::Type{T}) where {T} = (native(T) || (FFTL.generic_float(T) && isbitstype(T))) ? T :
+  throw(ArgumentError("GPU plans need Float32, Float64 or another isbits floating-point type other than Float16, got $T"))
+
+# exp(iπ a/b) for a table of element type T: in Float64 for Float32 and Float64, else in BigFloat
+cpi(::Type{T}, a, b) where {T} = native(T) ? cispi(a / b) : setprecision(() -> cispi(big(a) / b), BigFloat, 256)
+# 1/M as T
+recip(::Type{T}, M) where {T} = native(T) ? T(1 / M) : T(setprecision(() -> inv(big(M)), BigFloat, 256))
 
 # Generated kernels live here: KernelAbstractions' macros and the codelet operations in scope.
 module Kernels
@@ -119,15 +136,18 @@ cuda_mod() = (isassigned(CUDA_MODULE) || (CUDA_MODULE[] = Base.require(Base.iden
 # Hardware limits a plan is built for, in complex values of the plan's element type:
 #   nstat  per static workgroup buffer (@localmem): device workgroup memory, at most NMAX
 #   nmax   per workgroup with CUDA dynamic shared memory (opt-in limit, at most DYN_BYTES);
-#          nstat on other backends
+#          nstat on other backends and for element types other than Float32 and Float64
 #   wmax   threads per workgroup
 #   slc    bytes of the system level cache (Apple GPUs; the :apple rules use it)
+#   rmax   largest radix of the power-of-two part of the local chains (lradix_max)
 struct Limits
   nstat::Int
   nmax::Int
   wmax::Int
   slc::Int
+  rmax::Int
 end
+Limits(nstat, nmax, wmax, slc) = Limits(nstat, nmax, wmax, slc, 16)
 const LIM0 = Limits(NMAX, NMAX, 1024, 48 << 20)   # M1 Max, Float32
 
 # System level cache of Apple chips by name (not reported by Metal). The M1 Max value is the one
@@ -158,10 +178,14 @@ end
 
 function device_limits(backend, ::Type{T}) where {T}
   info = try device_info(backend) catch; nothing end
-  info === nothing && return LIM0   # other backends (CPU, ROCm, oneAPI): the M1 values
+  rmax = lradix_max(T)
+  # other backends (CPU, ROCm, oneAPI): the M1 values
+  info === nothing && return Limits(LIM0.nstat, LIM0.nmax, LIM0.wmax, LIM0.slc, rmax)
   tg, dyn, wmax, slc = info
   nstat = min(NMAX, tg ÷ sizeof(Complex{T}))
-  Limits(nstat, max(nstat, dyn ÷ sizeof(Complex{T})), min(wmax, 1024), slc > 0 ? slc : LIM0.slc)
+  # dynamic shared memory takes the raw CUDA kernels, which only Float32 and Float64 use
+  nmax = native(T) ? max(nstat, dyn ÷ sizeof(Complex{T})) : nstat
+  Limits(nstat, nmax, min(wmax, 1024), slc > 0 ? slc : LIM0.slc, rmax)
 end
 
 # CUDA needs to be in scope in Kernels for the dyn flavor; the compile helper is installed once
@@ -204,6 +228,10 @@ const PKERNELS_LOCK = ReentrantLock()
 # Radix 8 from 512 on: twice the threads per workgroup (batch 4096 × 1024: 0.95× Metal
 # instead of 1.36×, batch 512 × 4096: 0.89× instead of 1.08×); below, radix 16.
 lradix(n) = n >= 512 ? 8 : 16
+# Largest radix of the power-of-two part of the local chains: lradix's for Float32 and Float64;
+# 4 for the other element types, whose values take several registers each (radix 16 runs at about
+# half the speed of radix 4 there, see the design decisions).
+lradix_max(::Type{T}) where {T} = native(T) ? 16 : 4
 const TWLEV = 3             # number of factor tables of W_N^t
 
 # Largest prime factor with a codelet in a kernel; lengths with larger ones use Bluestein's
@@ -219,7 +247,7 @@ const KA_MAX_PRIME = 31
 # [16, 9, 7] 215/250, [8, 2, 9, 7] 249/310; 100 as [10, 10] 83/83, [4, 5, 5] 99/73). Plain
 # passes keep the many small stages: a single line of 1500 (r2c 3000) runs in one workgroup,
 # where [4, 3, 5, 5, 5] has 300 threads and [15, 10, 10] 100 (41 against 58 µs).
-local_radices(n, balanced = false) = balanced && !ispow2(n) ? balanced_radices(n) : chain_radices(n)
+local_radices(n, balanced = false, rmax = 16) = balanced && !ispow2(n) ? balanced_radices(n) : chain_radices(n, min(lradix(n), rmax))
 
 function balanced_radices(n)
   f, rest = FFTL.factorize(n, KA_MAX_PRIME)
@@ -298,7 +326,7 @@ local_twcount(n, rs) = sum((R - 1) * (L ÷ R) for (R, L) in zip(rs, accumulate(�
 function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1, 0), pady = (1, 0), lim = LIM0, rhook = 0,
                      pre = rhook > 0, post = rhook < 0, xreal = false, blue2 = false, ragged = false, rader = false, rpack = nothing, raw = false)
   rhook = abs(rhook)
-  @lock PKERNELS_LOCK get!(PKERNELS, (R, G, σ, T, s, N, E, B, Nx, Ny, padx, pady, G * R > lim.nstat, rhook, pre, post, xreal, blue2, ragged, rader, rpack, raw)) do
+  @lock PKERNELS_LOCK get!(PKERNELS, (R, G, σ, T, s, N, E, B, Nx, Ny, padx, pady, G * R > lim.nstat, lim.rmax, rhook, pre, post, xreal, blue2, ragged, rader, rpack, raw)) do
     # padded layouts (n1, pad): logical index L at L + pad ⌊L / n1⌋; a LineMap (padx/pady of a
     # plan over selected lines) maps through the same padmap
     PX = padx isa Tuple ? Int32.(padx) : (padx, nothing); PY = pady isa Tuple ? Int32.(pady) : (pady, nothing)
@@ -306,7 +334,7 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
     # the addresses of the kernels that only read and write the plain layout (ragged lanes, Rader)
     xr(ex) = padx isa Tuple ? ex : :(padmap($ex, $padx, nothing))
     yr(ex) = pady isa Tuple ? ex : :(padmap($ex, $pady, nothing))
-    rs = local_radices(R, blue2)
+    rs = local_radices(R, blue2, lim.rmax)
     m = N ÷ (R * s)
     sp = E * s                           # stride of q in memory
     Lp = E * N ÷ R                       # lanes per batch item
@@ -649,7 +677,7 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
       cnt = cld(nb, W)
       # the last round may run past nb: compute a clamped butterfly, skip its stores
       guard(c, ex) = W * (c + 1) > nb ? :(if tid + $(I(W * c)) < $(I(nb)); $ex; end) : ex
-      stmts, a, X = FFTL.codelet(r, σc)
+      stmts, a, X = FFTL.codelet(r, σc; exact = !native(T))
       stmts = [retype(e, T) for e in stmts]
       for c in 0:cnt-1
         pc = Symbol("p_", c); qc = Symbol("q_", c)
@@ -930,15 +958,15 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
 end
 
 # local chain twiddles (stage i: w_L^(k p) at off_i + (r-1) p + k), then the factor tables of W_N
-function pass_twiddles(T, R, σ, N, balanced = false)
+function pass_twiddles(T, R, σ, N, balanced = false, rmax = 16)
   t = Complex{T}[]; L = R
-  for r in local_radices(R, balanced)
+  for r in local_radices(R, balanced, rmax)
     mm = L ÷ r
-    append!(t, vec([Complex{T}(cispi(2σ * k * p / L)) for k in 1:r-1, p in 0:mm-1]))
+    append!(t, vec([Complex{T}(cpi(T, 2σ * k * p, L)) for k in 1:r-1, p in 0:mm-1]))
     L = mm
   end
   ebits = cld(8 * sizeof(Int) - leading_zeros(N - 1), TWLEV)
-  [t; [Complex{T}(cispi(2σ * mod(j << (i * ebits), N) / N)) for j in 0:(1 << ebits)-1, i in 0:TWLEV-1][:]]
+  [t; [Complex{T}(cpi(T, 2σ * mod(j << (i * ebits), N), N)) for j in 0:(1 << ebits)-1, i in 0:TWLEV-1][:]]
 end
 
 # largest G ≤ lim dividing d (1: G is always divisible; also covers lim < 1 from the W cap)
@@ -946,10 +974,10 @@ divisor_le(d, lim) = maximum(g for g in 1:min(d, lim) if d % g == 0; init = 1)
 
 # G for a pass: G R ≤ cap (workgroup memory), G ≤ gmax, G | sp (or G | m when sp = 1, G | B for
 # batch lanes).
-function pass_G_cap(R, s, m, E, B, gmax, N, cap, wmax)
+function pass_G_cap(R, s, m, E, B, gmax, N, cap, wmax, rmax = 16)
   lim = min(cap ÷ R, gmax, E > 1 && R == N ? 16 : gmax)   # one-pass strided dimension: G ≤ 16 measured best
   # also keep W = cld(G·R, largest radix) ≤ wmax threads per workgroup
-  lim = min(lim, (wmax * maximum(local_radices(R); init = 1)) ÷ R)
+  lim = min(lim, (wmax * maximum(local_radices(R, false, rmax); init = 1)) ÷ R)
   sp = E * s
   # one-pass transforms of contiguous data: about 512 elements per workgroup measured best
   E * m * s == 1 && return divisor_le(B, min(lim, max(1, 512 ÷ R)))
@@ -969,10 +997,10 @@ end
 # 2^22 [2048] G4 -- all W = 1000..1024 threads.
 function pass_G(R, s, m, E, B, gmax, lim = LIM0)
   N = R * m * s
-  G = pass_G_cap(R, s, m, E, B, gmax, N, lim.nstat, lim.wmax)
+  G = pass_G_cap(R, s, m, E, B, gmax, N, lim.nstat, lim.wmax, lim.rmax)
   lim.nmax <= lim.nstat && return G
-  Gd = pass_G_cap(R, s, m, E, B, gmax, N, lim.nmax, lim.wmax)
-  Gd > G && ispow2(R) && R >= 1024 && 8 * cld(Gd * R, maximum(local_radices(R); init = 1)) >= 7 * lim.wmax ? Gd : G
+  Gd = pass_G_cap(R, s, m, E, B, gmax, N, lim.nmax, lim.wmax, lim.rmax)
+  Gd > G && ispow2(R) && R >= 1024 && 8 * cld(Gd * R, maximum(local_radices(R, false, lim.rmax); init = 1)) >= 7 * lim.wmax ? Gd : G
 end
 
 # Pass lengths (powers of two). A last pass of radix ≤ 16 needs no exchange in threadgroup
@@ -999,7 +1027,7 @@ end
 
 function default_passes(N, prof = :apple, lim = LIM0)
   prof === :generic && return generic_passes(N, lim)
-  ispow2(N) || return mixed_passes(N, Limits(lim.nstat, lim.nstat, lim.wmax, lim.slc))
+  ispow2(N) || return mixed_passes(N, Limits(lim.nstat, lim.nstat, lim.wmax, lim.slc, lim.rmax))
   e = trailing_zeros(N)
   N <= lim.nstat && return [N]
   e <= 21 && return [1 << cld(e, 2), 1 << (e ÷ 2)]       # 2^21 complex F32 still fit the SLC
@@ -1101,7 +1129,7 @@ end
 # 125³ G 5 → 16 0.88×, 243² G 9 → 16 1.12×, 99³, 105³, 135²×64 1.00–1.03×). Apple GPUs only:
 # on an RTX A6000 the second dimension of rfft 256² (129 lines of 256, G 3 → 16) took 1.8× as long
 # in Float64 (1.08× in Float32).
-ragged_G(R, E, B, gmax, lim) = max(1, min(lim.nstat ÷ R, gmax, 16, (lim.wmax * maximum(local_radices(R))) ÷ R, E * B))
+ragged_G(R, E, B, gmax, lim) = max(1, min(lim.nstat ÷ R, gmax, 16, (lim.wmax * maximum(local_radices(R, false, lim.rmax))) ÷ R, E * B))
 
 # Rader along a dimension of prime length p whose p - 1 is smooth and fits one pass: with a
 # generator g of the multiplicative group mod p, a_q = x_(g^q) and b_m = W^(g^-m) (W = e^(σ2πi/p)),
@@ -1133,8 +1161,8 @@ end
 function rader_tables(backend, ::Type{T}, p, σ) where {T}
   g = primitive_root(p); gi = powermod(g, p - 2, p); L = p - 1
   pin = [powermod(g, q, p) for q in 0:L-1]; pout = [powermod(gi, k, p) for k in 0:L-1]
-  b = [cispi(2σ * pout[m+1] / p) for m in 0:L-1]
-  bhat = FFTL.plan_fft(b) * b ./ L
+  b = [cpi(T, 2σ * pout[m+1], p) for m in 0:L-1]
+  bhat = native(T) ? FFTL.plan_fft(b) * b ./ L : setprecision(() -> FFTL.plan_fft(b) * b ./ L, BigFloat, 256)
   kinv = zeros(Int, L); for k in 0:L-1; kinv[pout[k+1]] = k; end
   dcin = KA.allocate(backend, Complex{T}, 2L); copyto!(dcin, [Complex{T}.(pin, pout); Complex{T}.(kinv)])
   dbh = KA.allocate(backend, Complex{T}, L); copyto!(dbh, Complex{T}.(bhat))
@@ -1148,7 +1176,7 @@ end
 # (284 µs against 364 µs fused at G = 8).
 blue_ragged_G(M, E, B, lim, prof = :apple) =
   E == 1 && prof !== :apple ? 1 :
-  max(1, min(lim.nstat ÷ M, (lim.wmax * maximum(local_radices(M, true))) ÷ M, E > 1 ? 8 : max(1, 512 ÷ M), E * B))
+  max(1, min(lim.nstat ÷ M, (lim.wmax * maximum(local_radices(M, true, lim.rmax))) ÷ M, E > 1 ? 8 : max(1, 512 ÷ M), E * B))
 
 # Bluestein along a dimension of length N (prime factor > KA_MAX_PRIME):
 # X_k = c_k Σ_j (x_j c_j) conj(c_{k-j}), c_j = exp(σ iπ j²/N), as a cyclic convolution of length
@@ -1165,7 +1193,7 @@ end
 
 function bluestein_tables(backend, T, N, σ)
   M = bluestein_length(2N - 1, device_profile(backend), device_limits(backend, T))
-  c = [Complex{T}(cispi(σ * mod(j * j, 2N) / N)) for j in 0:N-1]   # j² mod 2N keeps the argument small
+  c = [Complex{T}(cpi(T, σ * mod(j * j, 2N), N)) for j in 0:N-1]   # j² mod 2N keeps the argument small
   b = zeros(Complex{T}, M)
   b[1] = conj(c[1])
   for j in 1:N-1; b[j+1] = b[M-j+1] = conj(c[j+1]); end
@@ -1173,7 +1201,7 @@ function bluestein_tables(backend, T, N, σ)
   bhat = KA.allocate(backend, Complex{T}, M)
   P = KAPlan(backend, T, (M,), -1)
   launch!(bhat, db, P); KA.synchronize(backend)
-  bhat .*= T(1 / M)
+  bhat .*= recip(T, M)
   dc = KA.allocate(backend, Complex{T}, N); copyto!(dc, c)
   M, dc, bhat
 end
@@ -1239,7 +1267,9 @@ function KAPlan(backend, ::Type{T}, dims::NTuple{D,Int}, σ; region = 1:D, radic
     N = dims[d]; E = prod(dims[1:d-1]; init = 1); B = prod(dims[d+1:end]; init = 1)
     # a single line of a large prime runs in one workgroup: Bluestein's passes are faster there
     # (M1, c2c 1009: Rader 55 µs, Bluestein 47 µs; c2c 101: Rader 30 µs, Bluestein 67 µs)
-    if radices === nothing && !xreal && rader_ok(N, lim) && (E * B > 1 || N <= 512)
+    # Rader's permutation tables are integers in T, read with unsafe_trunc: Float32 and Float64
+    # only, the other element types take Bluestein
+    if radices === nothing && !xreal && native(T) && rader_ok(N, lim) && (E * B > 1 || N <= 512)
       # one kernel: X_0 and the cyclic convolution of length N - 1 (see rader_tables)
       cin, bhat = rader_tables(backend, T, N, σ)
       push!(rsall, [N - 1])
@@ -1264,8 +1294,8 @@ function KAPlan(backend, ::Type{T}, dims::NTuple{D,Int}, σ; region = 1:D, radic
     # more workgroups at once)
     G0 = blue && length(rs) == 1 ? pass_G(M, 1, 1, E, B, gmax, lim) : 0
     hlim = hook_limits(lim, backend)
-    Gb = blue && length(rs) == 1 ? max(blue_ragged_G(M, E, B, hlim, prof), min(G0, (hlim.wmax * maximum(local_radices(M, true))) ÷ M)) : 0
-    if blue && length(rs) == 1 && (G0 * M ÷ maximum(local_radices(M)) >= 32 || Gb > G0)
+    Gb = blue && length(rs) == 1 ? max(blue_ragged_G(M, E, B, hlim, prof), min(G0, (hlim.wmax * maximum(local_radices(M, true, lim.rmax))) ÷ M)) : 0
+    if blue && length(rs) == 1 && (G0 * M ÷ maximum(local_radices(M, false, lim.rmax)) >= 32 || Gb > G0)
       # G from the kernel's own (balanced) radices, W ≤ 256 on Metal; ragged lanes unless the
       # divisor G stays (a single line keeps the plain kernel) and nothing is packed
       dst = arr_next(cur)
@@ -1370,7 +1400,7 @@ function KAPlan(backend, ::Type{T}, dims::NTuple{D,Int}, σ; region = 1:D, radic
   end
   # CUDA launches every pass as a raw kernel compiled here: a call costs about the bare CUDA.jl
   # launch, the KernelAbstractions path about 2 µs more per pass (A6000, small transforms)
-  raw = nameof(typeof(backend)) === :CUDABackend
+  raw = nameof(typeof(backend)) === :CUDABackend && native(T)
   steps = Any[]
   for (i, sp) in enumerate(specs)
     G = haskey(sp, :G) ? sp.G : pass_G(sp.R, sp.s, sp.m, sp.E, sp.B, gmax, 4 <= get(sp, :rh, 0) <= 7 ? hook_limits(lim, backend) : lim)
@@ -1386,14 +1416,14 @@ function KAPlan(backend, ::Type{T}, dims::NTuple{D,Int}, σ; region = 1:D, radic
                                       rhook = get(sp, :rh, 0), pre = get(sp, :pre, get(sp, :rh, 0) == 1),
                                       post = get(sp, :post, get(sp, :rh, 0) == -1), xreal = get(sp, :xreal, false),
                                       blue2 = get(sp, :blue2, false), ragged = get(sp, :ragged, false), rader = get(sp, :rader, false), rpack = get(sp, :rpack, nothing), raw)
-    t = pass_twiddles(T, sp.R, sp.σ, sp.M, get(sp, :blue2, false))
+    t = pass_twiddles(T, sp.R, sp.σ, sp.M, get(sp, :blue2, false), lim.rmax)
     # packed DCT-II/DST-II: the post twiddles exp(-iπk/(2n)) behind the pass twiddles
     if get(sp, :rpack, nothing) !== nothing
       pm, pn = sp.rpack[1], sp.rpack[3]; M2 = pn ÷ 2
-      pm in (:dct2, :dst2) && append!(t, [Complex{T}(cispi(-k / (2pn))) for k in 0:pn-1])
-      pm === :r2ce && append!(t, [Complex{T}(complex(0, -0.5) * cispi(-2k / pn)) for k in 0:M2])
-      pm === :c2re && append!(t, [Complex{T}(complex(0, 1) * cispi(2k / pn)) for k in 0:M2])
-      pm in (:dct2e, :dst2e) && append!(t, [[Complex{T}(cispi(-2k / pn)) for k in 0:M2]; [Complex{T}(cispi(-k / (2pn))) for k in 0:M2]])
+      pm in (:dct2, :dst2) && append!(t, [Complex{T}(cpi(T, -k, 2pn)) for k in 0:pn-1])
+      pm === :r2ce && append!(t, [Complex{T}(complex(0, -0.5) * cpi(T, -2k, pn)) for k in 0:M2])
+      pm === :c2re && append!(t, [Complex{T}(complex(0, 1) * cpi(T, 2k, pn)) for k in 0:M2])
+      pm in (:dct2e, :dst2e) && append!(t, [[Complex{T}(cpi(T, -2k, pn)) for k in 0:M2]; [Complex{T}(cpi(T, -k, 2pn)) for k in 0:M2]])
     end
     tw = KA.allocate(backend, Complex{T}, length(t)); copyto!(tw, t)
     if raw || bytes > 0
@@ -1442,7 +1472,7 @@ end
 # for the DCT-III hook kernel of 1024² (instead of 1024), so other backends keep the 256 cap. On CUDA
 # the cap would force G ≤ 4 in the first pass of a 2^20 DCT-IV and cost up to 1.4× (A6000).
 hook_limits(lim::Limits, backend) =
-  nameof(typeof(backend)) === :CUDABackend ? lim : Limits(lim.nstat, lim.nmax, min(lim.wmax, 256), lim.slc)
+  nameof(typeof(backend)) === :CUDABackend ? lim : Limits(lim.nstat, lim.nmax, min(lim.wmax, 256), lim.slc, lim.rmax)
 
 # Padding the intermediate arrays: a pass that reads and writes with a large power-of-two
 # stride (64 rows 2 MB apart) runs at a third of the bandwidth beyond the SLC; with padded
@@ -1547,8 +1577,8 @@ function run_step!((kern, nd, tw, cin, cout, src, dst), y, x, sc = nothing)
   nothing
 end
 
-FFTL.plan_ka(backend, ::Type{T}, dims::Tuple, σ::Integer; region = 1:length(dims), kw...) where {T<:FFTL.FFTLFloat} =
-  KAPlan(backend, T, Tuple(Int.(dims)), Int(σ); region, kw...)
+FFTL.plan_ka(backend, ::Type{T}, dims::Tuple, σ::Integer; region = 1:length(dims), kw...) where {T<:AbstractFloat} =
+  KAPlan(backend, check_eltype(T), Tuple(Int.(dims)), Int(σ); region, kw...)
 
 Base.size(p::KAPlan) = p.sz
 Base.ndims(::KAPlan{T,N}) where {T,N} = N

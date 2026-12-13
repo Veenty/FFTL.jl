@@ -185,3 +185,46 @@ end
   @test relerr(ya, dftn(a, 1:3)) < tol(Float32)
 end
 
+
+include("doubleword.jl")
+
+# Another floating-point element type (FFTL.generic_float), as GPUs without Float64 use with
+# double-word types built from Float32: here DW, two Float64 (about 106 bits). The twiddle tables
+# and the codelet constants are computed in the precision of the type, so the errors are near its
+# own eps (~1e-32) rather than Float64's (~1e-16). Prime lengths take Bluestein (no Rader).
+@testset "KernelAbstractions plans of another element type (CPU backend)" begin
+  be = KernelAbstractions.CPU()
+  KAX = Base.get_extension(FFTL, :FFTLKernelAbstractionsExt)
+  dtol = 1e-29
+  setprecision(BigFloat, 128) do
+    rdw(dims) = [DW(rand(BigFloat) - 0.5) for _ in CartesianIndices(dims)]
+    for (dims, region) in (((64,), 1:1), ((1000,), 1:1), ((2^13,), 1:1), ((37,), 1:1), ((101,), 1:1),
+                           ((12, 10), 1:2), ((16, 9, 5), 1:3), ((8, 37), 2:2), ((6, 7, 8), 2:3))
+      x = complex.(rdw(dims), rdw(dims))
+      p = FFTL.plan_ka(be, DW, dims, -1; region)
+      y = p * x; KernelAbstractions.synchronize(be)
+      @test relerr(dwbig.(y), FFTL.fft(dwbig.(x), region)) < dtol
+      z = inv(p) * y; KernelAbstractions.synchronize(be)
+      @test relerr(dwbig.(z), dwbig.(x)) < dtol
+    end
+    for (dims, region) in (((1000,), 1:1), ((37,), 1:1), ((64,), 1:1), ((16, 30), 1:2), ((15, 8), 1:2))
+      r = rdw(dims)
+      Y = FFTL.plan_ka_rfft(be, DW, dims; region) * r; KernelAbstractions.synchronize(be)
+      @test relerr(dwbig.(Y), FFTL.rfft(dwbig.(r), region)) < dtol
+      s = FFTL.plan_ka_brfft(be, DW, dims; region) * Y; KernelAbstractions.synchronize(be)
+      @test relerr(dwbig.(s), prod(dims[d] for d in region) .* dwbig.(r)) < dtol
+    end
+    for (k, n) in ((FFTL.REDFT10, 40), (FFTL.REDFT01, 40), (FFTL.REDFT11, 32), (FFTL.RODFT00, 36))
+      r = rdw((n,))
+      y = FFTL.plan_ka_r2r(be, DW, (n,), k) * r; KernelAbstractions.synchronize(be)
+      @test relerr(dwbig.(y), FFTL.r2r(dwbig.(r), k)) < dtol
+    end
+  end
+  # local chains of radix ≤ 4 for these types; Float32 and Float64 keep lradix's rule
+  @test KAX.lradix_max(DW) == 4 && KAX.lradix_max(Float32) == KAX.lradix_max(Float64) == 16
+  @test maximum(KAX.local_radices(256, false, KAX.lradix_max(DW))) == 4
+  @test KAX.local_radices(256) == KAX.local_radices(256, false, 16) == [16, 16]
+  # isbits floating-point types only, Float16 excluded (as on the CPU)
+  @test_throws ArgumentError FFTL.plan_ka(be, Float16, (8,), -1)
+  @test_throws ArgumentError FFTL.plan_ka(be, BigFloat, (8,), -1)
+end
