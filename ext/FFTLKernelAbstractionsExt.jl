@@ -36,17 +36,85 @@ retype(x, T) = x
 # Element types: Float32 and Float64 (FFTL.FFTLFloat), and the other floating-point types of the
 # generic CPU path (FFTL.generic_float), such as double-word types built from Float32 that give
 # more than single precision on GPUs without Float64. For the latter the twiddle tables and the
-# codelet constants are computed in BigFloat of 256 bits (Float64 would limit them to about
-# 1e-16), the local chains use small radices (lradix_max), and CUDA runs them through
-# KernelAbstractions' launches (the raw kernels compute some twiddles on the device in T).
+# codelet constants are computed in BigFloat (Float64 would limit them to about 1e-16), lengths
+# that take Rader's algorithm take Bluestein's (Rader's table holds integers read with
+# unsafe_trunc), and CUDA runs them through KernelAbstractions' launches (the raw kernels compute
+# some twiddles on the device in T).
 native(::Type{T}) where {T} = T <: FFTL.FFTLFloat
-check_eltype(::Type{T}) where {T} = (native(T) || (FFTL.generic_float(T) && isbitstype(T))) ? T :
-  throw(ArgumentError("GPU plans need Float32, Float64 or another isbits floating-point type other than Float16, got $T"))
+function check_eltype(::Type{T}) where {T}
+  native(T) && return T
+  FFTL.generic_float(T) && isbitstype(T) && hasmethod(T, Tuple{BigFloat}) && return T
+  throw(ArgumentError("GPU plans need Float32, Float64 or another isbits floating-point type other than Float16 with a conversion from BigFloat, got $T"))
+end
 
-# exp(iπ a/b) for a table of element type T: in Float64 for Float32 and Float64, else in BigFloat
-cpi(::Type{T}, a, b) where {T} = native(T) ? cispi(a / b) : setprecision(() -> cispi(big(a) / b), BigFloat, 256)
-# 1/M as T
-recip(::Type{T}, M) where {T} = native(T) ? T(1 / M) : T(setprecision(() -> inv(big(M)), BigFloat, 256))
+# The tables and constants of another type are computed in BigFloat of precision(T) + 64 bits, at
+# least 256 (also where precision(T) is not defined: Base's fallback throws): f() in that
+# precision. (On Julia 1.10 setprecision sets the precision of all tasks while f runs; from 1.11
+# on it is scoped to the task.)
+type_precision(::Type{T}) where {T} = something(try precision(T) catch; nothing end, typemax(Int) ÷ 2)
+table_precision(::Type{T}) where {T} = max(256, min(type_precision(T), 1 << 20) + 64)
+intables(f, ::Type{T}) where {T} = native(T) ? f() : setprecision(f, BigFloat, table_precision(T))
+
+# Double-Float64 values hi + lo (about 106 bits) for the tables of types of at most 106 bits:
+# exp(iπ a/b) as the product of two correctly rounded roots of a small table (as the factor
+# tables of the long four-step on the CPU), one complex product per entry instead of a BigFloat
+# cispi (3 µs). The error is that of the product, a few units of 2^-106.
+struct DD <: Real
+  hi::Float64
+  lo::Float64
+end
+@inline dd_fast_two_sum(a, b) = (s = a + b; (s, b - (s - a)))
+@inline dd_two_sum(a, b) = (s = a + b; v = s - a; (s, (a - (s - v)) + (b - v)))
+@inline function Base.:+(x::DD, y::DD)
+  s, e = dd_two_sum(x.hi, y.hi); t, f = dd_two_sum(x.lo, y.lo)
+  s, e = dd_fast_two_sum(s, e + t)
+  DD(dd_fast_two_sum(s, e + f)...)
+end
+Base.:-(x::DD) = DD(-x.hi, -x.lo)
+Base.:-(x::DD, y::DD) = x + (-y)
+@inline function Base.:*(x::DD, y::DD)
+  p = x.hi * y.hi
+  DD(dd_fast_two_sum(p, fma(x.hi, y.lo, fma(x.lo, y.hi, fma(x.hi, y.hi, -p))))...)
+end
+function Base.:/(x::DD, y::DD)
+  q1 = x.hi / y.hi; r = x - DD(q1, 0.0) * y; q2 = r.hi / y.hi
+  DD(dd_fast_two_sum(q1, q2)...)
+end
+DD(x::BigFloat) = (h = Float64(x); DD(h, Float64(x - h)))
+DD(x::Union{Integer,Float64}) = DD(Float64(x), 0.0)
+DD(x::DD) = x
+Base.promote_rule(::Type{DD}, ::Type{<:Union{Integer,Float64}}) = DD
+Base.convert(::Type{DD}, x::Union{Integer,Float64}) = DD(x)
+Base.zero(::Type{DD}) = DD(0.0, 0.0)
+Base.one(::Type{DD}) = DD(1.0, 0.0)
+# a DD value in T (T(lo) adds the bits beyond Float64's)
+todd(::Type{T}, x::DD) where {T} = T(x.hi) + T(x.lo)
+
+# The roots exp(iπ r/b), r < W, and exp(iπ qW/b), 0 ≤ q ≤ 2b/W, W ≈ √(2b), of one denominator b
+const ROOTS = Dict{Int,Tuple{Int,Vector{Complex{DD}},Vector{Complex{DD}}}}()
+const ROOTS_LOCK = ReentrantLock()
+function dd_roots(b::Int)
+  @lock ROOTS_LOCK get!(ROOTS, b) do
+    W = isqrt(2b) + 1
+    c(r) = (z = setprecision(() -> cispi(big(r) / b), BigFloat, 256); Complex(DD(real(z)), DD(imag(z))))
+    (W, [c(r) for r in 0:W-1], [c(q * W) for q in 0:2b ÷ W])
+  end
+end
+function dd_cpi(a::Int, b::Int)
+  W, lo, hi = dd_roots(b)
+  r = mod(a, 2b)
+  hi[r ÷ W + 1] * lo[r % W + 1]
+end
+# DD tables for the types of at most 106 bits that convert from Float64
+ddtables(::Type{T}) where {T} = !native(T) && type_precision(T) <= 106 && hasmethod(T, Tuple{Float64})
+
+# exp(iπ a/b) for a table of element type T: in Float64 for Float32 and Float64, in DD (ddtables)
+# or in BigFloat (call within intables)
+cpi(::Type{T}, a, b) where {T} = native(T) ? cispi(a / b) : ddtables(T) ? dd_cpi(Int(a), Int(b)) : cispi(big(a) / b)
+# a table of element type T from the values f() computes (see cpi)
+tovalue(::Type{T}, z::Complex{DD}) where {T} = Complex(todd(T, real(z)), todd(T, imag(z)))
+tovalue(::Type{T}, z) where {T} = Complex{T}(z)
+table(f, ::Type{T}) where {T} = intables(() -> map(z -> tovalue(T, z), f()), T)
 
 # Generated kernels live here: KernelAbstractions' macros and the codelet operations in scope.
 module Kernels
@@ -139,7 +207,8 @@ cuda_mod() = (isassigned(CUDA_MODULE) || (CUDA_MODULE[] = Base.require(Base.iden
 #          nstat on other backends and for element types other than Float32 and Float64
 #   wmax   threads per workgroup
 #   slc    bytes of the system level cache (Apple GPUs; the :apple rules use it)
-#   rmax   largest radix of the power-of-two part of the local chains (lradix_max)
+#   rmax   largest radix of the power-of-two part of the local chains (lradix_max of the type);
+#          the kernels and their twiddle tables take it from the same Limits
 struct Limits
   nstat::Int
   nmax::Int
@@ -228,10 +297,11 @@ const PKERNELS_LOCK = ReentrantLock()
 # Radix 8 from 512 on: twice the threads per workgroup (batch 4096 × 1024: 0.95× Metal
 # instead of 1.36×, batch 512 × 4096: 0.89× instead of 1.08×); below, radix 16.
 lradix(n) = n >= 512 ? 8 : 16
-# Largest radix of the power-of-two part of the local chains: lradix's for Float32 and Float64;
-# 4 for the other element types, whose values take several registers each (radix 16 runs at about
-# half the speed of radix 4 there, see the design decisions).
-lradix_max(::Type{T}) where {T} = native(T) ? 16 : 4
+# Largest radix of the power-of-two part of the local chains: lradix's for Float32 and Float64,
+# GENERIC_RMAX for the other element types, whose values take several registers each (A/B on the
+# held-out sizes: 0.71 to 0.84 of the time of radix 16, see the design decisions)
+const GENERIC_RMAX = 4
+lradix_max(::Type{T}) where {T} = native(T) ? 16 : GENERIC_RMAX
 const TWLEV = 3             # number of factor tables of W_N^t
 
 # Largest prime factor with a codelet in a kernel; lengths with larger ones use Bluestein's
@@ -677,7 +747,7 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
       cnt = cld(nb, W)
       # the last round may run past nb: compute a clamped butterfly, skip its stores
       guard(c, ex) = W * (c + 1) > nb ? :(if tid + $(I(W * c)) < $(I(nb)); $ex; end) : ex
-      stmts, a, X = FFTL.codelet(r, σc; exact = !native(T))
+      stmts, a, X = intables(() -> FFTL.codelet(r, σc, native(T) ? Float64 : BigFloat), T)
       stmts = [retype(e, T) for e in stmts]
       for c in 0:cnt-1
         pc = Symbol("p_", c); qc = Symbol("q_", c)
@@ -962,11 +1032,11 @@ function pass_twiddles(T, R, σ, N, balanced = false, rmax = 16)
   t = Complex{T}[]; L = R
   for r in local_radices(R, balanced, rmax)
     mm = L ÷ r
-    append!(t, vec([Complex{T}(cpi(T, 2σ * k * p, L)) for k in 1:r-1, p in 0:mm-1]))
+    append!(t, vec(table(T) do; [cpi(T, 2σ * k * p, L) for k in 1:r-1, p in 0:mm-1]; end))
     L = mm
   end
   ebits = cld(8 * sizeof(Int) - leading_zeros(N - 1), TWLEV)
-  [t; [Complex{T}(cpi(T, 2σ * mod(j << (i * ebits), N), N)) for j in 0:(1 << ebits)-1, i in 0:TWLEV-1][:]]
+  [t; vec(table(T) do; [cpi(T, 2σ * mod(j << (i * ebits), N), N) for j in 0:(1 << ebits)-1, i in 0:TWLEV-1]; end)]
 end
 
 # largest G ≤ lim dividing d (1: G is always divisible; also covers lim < 1 from the W cap)
@@ -1030,8 +1100,10 @@ function default_passes(N, prof = :apple, lim = LIM0)
   ispow2(N) || return mixed_passes(N, Limits(lim.nstat, lim.nstat, lim.wmax, lim.slc, lim.rmax))
   e = trailing_zeros(N)
   N <= lim.nstat && return [N]
-  e <= 21 && return [1 << cld(e, 2), 1 << (e ÷ 2)]       # 2^21 complex F32 still fit the SLC
-  e <= 23 && return [1024, 1 << (e - 14), 16]
+  # (the guards on lim.nstat hold for Float32 and Float64; values of more than 16 bytes, such as
+  # double-word types of three Float32, fit fewer per workgroup)
+  e <= 21 && 1 << cld(e, 2) <= lim.nstat && return [1 << cld(e, 2), 1 << (e ÷ 2)]   # 2^21 complex F32 still fit the SLC
+  e <= 23 && 1024 <= lim.nstat && return [1024, 1 << (e - 14), 16]
   P = cld(e, 6)
   [1 << (e ÷ P + (i <= e % P)) for i in 1:P]
 end
@@ -1044,7 +1116,7 @@ beyond_slc(bytes, lim) = bytes > lim.slc ÷ 6 * 5
 function dim_passes(N, E, bytes; padded = false, first = true, last = true, prof = :apple, gmax = 64, lim = LIM0)
   E == 1 && return default_passes(N, prof, lim)
   if prof === :generic   # A6000: 256³ [256] per dimension 0.99× cuFFT; 4096² dim 2 [64, 64]
-    N <= 1024 && return [N]
+    N <= min(1024, lim.nstat) && return [N]
     # one pass of a strided dimension when its workgroups read/write at least 4 lanes per row
     # (2048² dim 2: [2048] G 4;  4096² and 3000² stay multi-pass: W > 1024 or G < 4)
     pass_G(N, 1, 1, E, 1, gmax, lim) >= 4 && return [N]
@@ -1055,7 +1127,7 @@ function dim_passes(N, E, bytes; padded = false, first = true, last = true, prof
     # Reading the unpadded input: passes ≤ 64 (4096² dim 2 only: [64, 64] 0.91×, [256, 16] 1.11×).
     # Between padded buffers passes ≤ 256; the one writing the unpadded result ≤ 16, unless the
     # whole dimension is ≤ 32 (1024×1024×32 dim 3: [32] instead of [2, 16]).
-    E * 8 <= 64 << 10 && N <= 1024 && return [N]
+    E * 8 <= 64 << 10 && N <= min(1024, lim.nstat) && return [N]
     last && N <= 32 && return [N]
     first && return balance_passes(N, cld(ceil(Int, log2(N)), 6))
     if last
@@ -1066,7 +1138,7 @@ function dim_passes(N, E, bytes; padded = false, first = true, last = true, prof
     return balance_passes(N, cld(ceil(Int, log2(N)), 8))
   end
   beyond_slc(bytes, lim) && return pack_passes(N, 16)
-  N <= 1024 && return [N]
+  N <= min(1024, lim.nstat) && return [N]
   balance_passes(N, 2)
 end
 
@@ -1161,8 +1233,8 @@ end
 function rader_tables(backend, ::Type{T}, p, σ) where {T}
   g = primitive_root(p); gi = powermod(g, p - 2, p); L = p - 1
   pin = [powermod(g, q, p) for q in 0:L-1]; pout = [powermod(gi, k, p) for k in 0:L-1]
-  b = [cpi(T, 2σ * pout[m+1], p) for m in 0:L-1]
-  bhat = native(T) ? FFTL.plan_fft(b) * b ./ L : setprecision(() -> FFTL.plan_fft(b) * b ./ L, BigFloat, 256)
+  b = [cispi(2σ * pout[m+1] / p) for m in 0:L-1]
+  bhat = FFTL.plan_fft(b) * b ./ L
   kinv = zeros(Int, L); for k in 0:L-1; kinv[pout[k+1]] = k; end
   dcin = KA.allocate(backend, Complex{T}, 2L); copyto!(dcin, [Complex{T}.(pin, pout); Complex{T}.(kinv)])
   dbh = KA.allocate(backend, Complex{T}, L); copyto!(dbh, Complex{T}.(bhat))
@@ -1193,7 +1265,7 @@ end
 
 function bluestein_tables(backend, T, N, σ)
   M = bluestein_length(2N - 1, device_profile(backend), device_limits(backend, T))
-  c = [Complex{T}(cpi(T, σ * mod(j * j, 2N), N)) for j in 0:N-1]   # j² mod 2N keeps the argument small
+  c = table(T) do; [cpi(T, σ * mod(j * j, 2N), N) for j in 0:N-1]; end   # j² mod 2N keeps the argument small
   b = zeros(Complex{T}, M)
   b[1] = conj(c[1])
   for j in 1:N-1; b[j+1] = b[M-j+1] = conj(c[j+1]); end
@@ -1201,7 +1273,7 @@ function bluestein_tables(backend, T, N, σ)
   bhat = KA.allocate(backend, Complex{T}, M)
   P = KAPlan(backend, T, (M,), -1)
   launch!(bhat, db, P); KA.synchronize(backend)
-  bhat .*= recip(T, M)
+  bhat .*= native(T) ? T(1 / M) : intables(() -> T(inv(big(M))), T)
   dc = KA.allocate(backend, Complex{T}, N); copyto!(dc, c)
   M, dc, bhat
 end
@@ -1420,10 +1492,10 @@ function KAPlan(backend, ::Type{T}, dims::NTuple{D,Int}, σ; region = 1:D, radic
     # packed DCT-II/DST-II: the post twiddles exp(-iπk/(2n)) behind the pass twiddles
     if get(sp, :rpack, nothing) !== nothing
       pm, pn = sp.rpack[1], sp.rpack[3]; M2 = pn ÷ 2
-      pm in (:dct2, :dst2) && append!(t, [Complex{T}(cpi(T, -k, 2pn)) for k in 0:pn-1])
-      pm === :r2ce && append!(t, [Complex{T}(complex(0, -0.5) * cpi(T, -2k, pn)) for k in 0:M2])
-      pm === :c2re && append!(t, [Complex{T}(complex(0, 1) * cpi(T, 2k, pn)) for k in 0:M2])
-      pm in (:dct2e, :dst2e) && append!(t, [[Complex{T}(cpi(T, -2k, pn)) for k in 0:M2]; [Complex{T}(cpi(T, -k, 2pn)) for k in 0:M2]])
+      pm in (:dct2, :dst2) && append!(t, table(T) do; [cpi(T, -k, 2pn) for k in 0:pn-1]; end)
+      pm === :r2ce && append!(t, table(T) do; [complex(0, -0.5) * cpi(T, -2k, pn) for k in 0:M2]; end)
+      pm === :c2re && append!(t, table(T) do; [complex(0, 1) * cpi(T, 2k, pn) for k in 0:M2]; end)
+      pm in (:dct2e, :dst2e) && append!(t, table(T) do; [[cpi(T, -2k, pn) for k in 0:M2]; [cpi(T, -k, 2pn) for k in 0:M2]]; end)
     end
     tw = KA.allocate(backend, Complex{T}, length(t)); copyto!(tw, t)
     if raw || bytes > 0

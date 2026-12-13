@@ -4,8 +4,9 @@ module FFTLGPUArraysExt
 using FFTL, KernelAbstractions, GPUArraysCore
 import AbstractFFTs
 
-# The element type of the plan: the array's own for the floating-point types of the generic CPU
-# path (as there), else FFTL.plan_type / FFTL.realtype (Float32, Float64, or conversion to Float64)
+# The element type of the plan: the array's own for the floating-point types that take the
+# generic path on the CPU, else FFTL.plan_type / FFTL.realtype (Float32, Float64, or conversion
+# to Float64)
 gpu_type(x) = FFTL.generic_float(FFTL.elreal(x)) ? FFTL.elreal(x) : FFTL.plan_type(x)
 gpu_realtype(x) = FFTL.generic_float(FFTL.elreal(x)) ? FFTL.elreal(x) : FFTL.realtype(x)
 

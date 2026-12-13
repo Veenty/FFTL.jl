@@ -1,7 +1,8 @@
 # A double-word floating-point type for the tests of GPU plans with other element types: the
-# value hi + lo of two Float64 (about 106 bits), with error-free transformations (Dekker,
-# Knuth; FMA for the products). An isbits AbstractFloat outside Float16/32/64, as the
-# double-word types built from Float32 that give more than single precision on GPUs.
+# value hi + lo of two Float64 (about 106 bits). An isbits AbstractFloat outside Float16/32/64,
+# as the double-word types built from Float32 that give more than single precision on GPUs.
+# Provenance: an own implementation of the error-free transformations TwoSum (Knuth) and
+# FastTwoSum (Dekker, 1971), with FMA for the error of a product; no code was taken over.
 struct DW <: AbstractFloat
   hi::Float64
   lo::Float64
@@ -25,6 +26,7 @@ end
 end
 @inline Base.muladd(x::DW, y::DW, z::DW) = x * y + z
 Base.zero(::Type{DW}) = DW(0.0, 0.0)
+Base.precision(::Type{DW}) = 106
 Base.one(::Type{DW}) = DW(1.0, 0.0)
 
 # host-side conversions and division (normalisations), through BigFloat

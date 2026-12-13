@@ -4,12 +4,12 @@
 
 - GPU plans take floating-point element types other than `Float32` and `Float64`: `plan_ka`,
   `plan_ka_rfft`, `plan_ka_brfft`, `plan_ka_r2r`, and `plan_fft` & co. on GPU arrays, for any
-  isbits type of the generic path (not `Float16`). Double-word types such as MultiFloats.jl's
-  `Float32x2` give about 48 bits on GPUs without `Float64`. Their twiddle tables and kernel
-  constants are computed in `BigFloat`, so the error is that of the type (`Float32x3`: about
-  2e-22); their local chains use radices up to 4, and prime lengths take
-  Bluestein's algorithm. `Float32` and `Float64` plans are unchanged.
-- `FFTL.codelet(r, σ; exact = true)` emits the constants as `BigFloat` literals.
+  isbits type of the generic path (not `Float16`) that converts from `BigFloat`. Double-word types
+  such as MultiFloats.jl's `Float32x2` give about 48 bits on GPUs without `Float64`. Their twiddle
+  tables and kernel constants are computed beyond `Float64`, so the error is that of the type
+  (`Float32x3`: about 2e-22); their local chains use radices up to 4, their passes fit the
+  workgroup memory of larger values, and lengths that take Rader's algorithm in `Float32` take
+  Bluestein's. `Float32` and `Float64` plans are unchanged.
 
 ## 0.3.5
 

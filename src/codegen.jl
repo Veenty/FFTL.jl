@@ -11,21 +11,22 @@
 # Odd primes use the symmetric form
 #   X_k, X_{r-k} = A ± σ·i·B,  A = a_0 + Σ_j (a_j + a_{r-j}) cos(2πjk/r),  B = Σ_j (a_j - a_{r-j}) sin(2πjk/r).
 #
-# The constants (cos, sin, √½) are Float64 literals, or with `exact` BigFloat literals of 256 bits
-# that the caller converts to its element type (the GPU kernels of other floating-point types:
-# Float64 constants would limit them to about 1e-16).
+# The constants (cos, sin, √½) are computed in the number type F: Float64 literals by default; the
+# GPU kernels of other floating-point types take BigFloat (at the caller's precision) and convert
+# the literals to their element type, as Float64 constants would limit them to about 1e-16.
 
 mutable struct CodeGen
   stmts::Vector{Any}
   n::Int
   σ::Int
-  exact::Bool
+  F::Type
 end
-CodeGen(σ, exact = false) = CodeGen(Any[], 0, σ, exact)
+CodeGen(σ, F = Float64) = CodeGen(Any[], 0, σ, F)
 
-# f(a / b) for f = cospi or sinpi: in Float64, or with g.exact in BigFloat of 256 bits
-trigpi(g::CodeGen, f, a, b) = g.exact ? setprecision(() -> f(big(a) / b), BigFloat, 256) : f(a / b)
-sqrthalf(g::CodeGen) = g.exact ? setprecision(() -> sqrt(big(0.5)), BigFloat, 256) : sqrt(0.5)
+# f(a / b) for f = cospi or sinpi, and √½, in the number type F (for Float64 the same values as
+# f(a / b) of the integers a, b)
+trigpi(g::CodeGen, f, a, b) = f(g.F(a) / b)
+sqrthalf(g::CodeGen) = sqrt(g.F(0.5))
 
 function emit!(g::CodeGen, ex)
   g.n += 1
@@ -130,14 +131,14 @@ function dft!(g::CodeGen, a::Vector)
 end
 
 """
-    codelet(r, σ; exact = false) -> (stmts, inputs, outputs)
+    codelet(r, σ, F = Float64) -> (stmts, inputs, outputs)
 
 Statements computing a size-`r` DFT with sign `σ` from the input symbols `a1…ar` into the
-returned output symbols. The constants are Float64 literals, with `exact = true` BigFloat
-literals of 256 bits.
+returned output symbols. The constants are literals of the number type `F` (`BigFloat`: at the
+precision in effect).
 """
-function codelet(r::Int, σ::Int; exact::Bool = false)
-  g = CodeGen(σ, exact)
+function codelet(r::Int, σ::Int, F::Type = Float64)
+  g = CodeGen(σ, F)
   a = [Symbol("a", j) for j in 1:r]
   X = dft!(g, [(s, 0) for s in a])
   out = [force!(g, X[k]) for k in 1:r]

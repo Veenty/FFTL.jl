@@ -732,88 +732,115 @@ and in-place transforms (`mul!(x, p, x)`) are not covered. The r2r plans keep th
 
 ## GPU: other floating-point element types
 
-**Decision (2026-12-12).** The KernelAbstractions plans take, besides `Float32` and `Float64`,
-the isbits floating-point types of the generic CPU path (`FFTL.generic_float`; not `Float16`).
-For these types:
+**Decision (2026-12-13).** The KernelAbstractions plans take, besides `Float32` and `Float64`,
+the isbits floating-point types of the generic CPU path (`FFTL.generic_float`, so not
+`Float16`) that convert from `BigFloat`. For these types:
 
-- **Tables and constants in `BigFloat`.** The twiddle tables (pass, Bluestein, real and
-  real-to-real hooks, four-step) are computed in `BigFloat` of 256 bits and stored in the
-  element type, and the codelet generator emits its constants as `BigFloat` literals
-  (`codelet(r, σ; exact = true)`) that the kernel generator converts. `Float32` and `Float64`
-  keep their tables and literals from `Float64`, unchanged.
-- **Local radices up to 4.** The power-of-two part of the local Stockham chains uses radix 4
-  at most (`lradix_max`, carried in the plan's `Limits` as `rmax` so that the kernels, their
-  twiddles and the workgroup rules agree).
-- **Bluestein for primes.** Rader's kernel reads its permutations as integers stored in the
-  element type, which needs `unsafe_trunc` on the device; the other types take Bluestein's
-  algorithm instead.
+- **Tables and constants beyond `Float64`.** The codelet generator computes its constants in the
+  number type it is given (`codelet(r, σ, BigFloat)`), and the kernel generator converts the
+  literals to the element type. The twiddle tables (passes, Bluestein, the real and
+  real-to-real hooks, the four-step) of types of at most 106 bits (`precision(T)`) are products
+  of two correctly rounded double-`Float64` roots from two tables of about ``\sqrt{2b}`` entries
+  per denominator ``b`` (the product form of [Plan tables of long lines from a few exact
+  values](@ref)), within a few units of ``2^{-106}``; other types take one `BigFloat` `cispi` per
+  entry. `BigFloat` values are computed in one precision scope per table and codelet, of
+  `precision(T) + 64` bits, at least 256.
+- **Local radices up to 4** for the power-of-two part of the chains (`GENERIC_RMAX`, carried in
+  the plan's `Limits` as `rmax`, from which the kernels and their twiddle tables take it).
+- **Pass rules within the workgroup memory of the type.** The Apple and generic pass rules take
+  a pass of up to 2048 (lengths up to 2²¹) or 1024 points only where that many values fit a
+  workgroup; values of more than 16 bytes (`Float32x3`: 24, 1365 per 32 KB) fit fewer.
+- **Bluestein where Rader would run.** Rader's kernel reads its permutations as integers stored
+  in the element type (`unsafe_trunc`); the other types take Bluestein's algorithm for those
+  lengths. Primes up to 31 keep their codelets.
 - **No raw CUDA kernels.** Some raw kernels compute twiddles on the device in the element type;
   the other types run through KernelAbstractions' launches, with static workgroup memory only.
 
+`Float32` and `Float64` keep their rules, tables and literals: their kernels and results are
+unchanged (bitwise, 36 transforms in both types on the KernelAbstractions CPU backend and 17 in
+`Float32` on an Apple M4 Max: complex with Rader and Bluestein lengths, real, DCT/DST kinds).
+
 **Why.** GPUs without `Float64` (Apple) or with slow `Float64` reach more than single precision
-with double-word types, the unevaluated sum of two `Float32` values, at about 48 bits
-(MultiFloats.jl's `Float32x2`; `Float32x3` at about 70). FFTL's kernels are generic in the
-element type: with `Float32x2` they ran unchanged, but every constant came from `Float64`, which
-limited `Float32x3` to about ``10^{-16}``.
+with double-word types, the unevaluated sum of two `Float32` values, about 48 bits
+(MultiFloats.jl's `Float32x2`; `Float32x3` about 70). The kernels are generic in the element
+type, but every table and constant came from `Float64`, which limited `Float32x3` to about
+``10^{-16}``.
 
-Accuracy on the Apple M4 Max GPU, relative 2-norm against FFTL's generic `Float64x2` transform,
-complex and r2c transforms of 4096, 1000, 101, 37, 32³ and 100×30 points:
+Accuracy on the Apple M4 Max GPU, relative 2-norm against FFTL's generic `Float64x2` transform
+(complex, r2c and DCT-II: 4096, 1000, 101, 32³, 100×30; real-to-real: DCT-I to IV, DST-I,
+DCT-II × DST-III in 2-D, 511 to 1024 points) or against `Float64` FFTW (larger sizes):
 
-| type | error |
-|---|---|
-| `Float32x2` | ``3.9 \cdot 10^{-15}`` – ``6.7 \cdot 10^{-15}`` |
-| `Float32x3`, constants from `Float64` | about ``10^{-16}`` |
-| `Float32x3`, constants in `BigFloat` | ``1.4 \cdot 10^{-22}`` – ``2.2 \cdot 10^{-22}`` |
+| type | small sizes | real-to-real | 6673 to 4096², held-out and grids |
+|---|---|---|---|
+| `Float32x2` | ``4.9`` – ``6.7 \cdot 10^{-15}`` | ``3.6`` – ``6.2 \cdot 10^{-15}`` | ``6.8 \cdot 10^{-15}`` – ``1.2 \cdot 10^{-14}`` |
+| `Float32x3`, tables and constants from `Float64` | about ``10^{-16}`` | | |
+| `Float32x3` | ``1.4`` – ``2.4 \cdot 10^{-22}`` | ``1.1`` – ``1.9 \cdot 10^{-22}`` | |
 
-The test type of `test/doubleword.jl` (two `Float64`) has errors of ``2 \cdot 10^{-32}`` on
-the CPU backend with this change and ``2`` to ``4 \cdot 10^{-16}`` with `Float64` tables or
-constants; the tests check ``10^{-29}``.
+The test type of `test/doubleword.jl` (two `Float64`) has errors of ``2 \cdot 10^{-32}`` on the
+CPU backend, and ``2`` to ``4 \cdot 10^{-16}`` with `Float64` tables or constants; the tests check
+``10^{-29}``. The double-`Float64` roots are within ``2.2 \cdot 10^{-32}`` of 256-bit values
+(12 000 random indices, denominators 7 to 2²⁴ + 3).
 
-The local radix: interleaved A/B on the Apple M4 Max GPU, MultiFloats.jl's `Float32x2`, the
-held-out sizes of `bench/harness/heldout.txt` (complex, forward), one process per variant and
-round, five rounds, median of 31 synchronized calls per process and the median over the rounds;
-radix 16 is the rule of `Float32`, radix 4 the new one, run twice (A/A):
+**The local radix.** Interleaved A/B on the M4 Max GPU, the held-out sizes of
+`bench/harness/heldout.txt`, timed as `bench/harness/gpu.jl` does (median of seven samples of
+back-to-back transforms with one synchronisation, after 50 ms of the same transform; max-norm
+error against `Float64` FFTW as validity): one process per variant and round, four rounds
+(order reversed every other round), the median over the rounds. Variants: the largest radix of
+the power-of-two part 16 (the rule of `Float32`), 8 and 4, and 16 and 4 run twice (A/A).
+`Float32x2`, complex, µs:
 
-| size | radix 16, µs | radix 4, µs | 4 / 16 | A/A (4 / 4) |
+| size | radix 16, µs | 8, µs | 4, µs | 8 / 16 | 4 / 16 |
+|---|---|---|---|---|---|
+| 558 | 131.6 | 131.8 | 131.7 | 1.00 | 1.00 |
+| 3040 | 65.4 | 65.4 | 63.4 | 1.00 | 0.97 |
+| 21 | 9.6 | 9.7 | 9.7 | 1.00 | 1.01 |
+| 104 | 26.0 | 26.0 | 27.3 | 1.00 | 1.05 |
+| 27 | 12.5 | 12.6 | 12.6 | 1.00 | 1.01 |
+| 1014 | 43.4 | 43.4 | 43.4 | 1.00 | 1.00 |
+| 2695 | 39.1 | 39.0 | 39.1 | 1.00 | 1.00 |
+| 775 | 135.2 | 135.8 | 135.5 | 1.00 | 1.00 |
+| 2376 | 37.7 | 37.7 | 37.7 | 1.00 | 1.00 |
+| 57 | 43.3 | 43.3 | 43.3 | 1.00 | 1.00 |
+| 578 | 60.7 | 60.7 | 60.7 | 1.00 | 1.00 |
+| 225 | 19.5 | 19.5 | 19.5 | 1.00 | 1.00 |
+| 92935 | 275.8 | 199.3 | 141.1 | 0.72 | 0.51 |
+| 6673 | 147.4 | 82.5 | 56.6 | 0.56 | 0.38 |
+| 40440 | 180.6 | 83.3 | 63.0 | 0.46 | 0.35 |
+| 20819 | 155.6 | 78.1 | 50.0 | 0.50 | 0.32 |
+| 601×323 | 517.9 | 516.9 | 503.2 | 1.00 | 0.97 |
+| 1124×314 | 1099.2 | 702.3 | 522.1 | 0.64 | 0.47 |
+| 1230×1242 | 3221.7 | 2653.4 | 2546.2 | 0.82 | 0.79 |
+| 1412×372 | 1743.1 | 1191.8 | 1093.9 | 0.68 | 0.63 |
+| 70×45×80 | 148.2 | 107.7 | 106.4 | 0.73 | 0.72 |
+| 139×117×156 | 3134.6 | 3141.5 | 3251.9 | 1.00 | 1.04 |
+| 124×38×100 | 1441.5 | 1440.5 | 1441.3 | 1.00 | 1.00 |
+
+Where the chains are the same under all caps (11 of the 23 sizes: odd lengths, or powers of
+two below the cap) the times are the same. Summary (geometric mean of the ratio to radix 16,
+best case, A/A band of the two controls):
+
+| case | 8 / 16 | 4 / 16 | best 4 / 16 | A/A |
 |---|---|---|---|---|
-| 558 | 497 | 503 | 1.01 | 1.30 |
-| 3040 | 552 | 540 | 0.98 | 0.99 |
-| 21 | 200 | 204 | 1.02 | 1.00 |
-| 104 | 307 | 316 | 1.03 | 0.99 |
-| 27 | 216 | 210 | 0.97 | 1.01 |
-| 1014 | 421 | 419 | 0.99 | 1.00 |
-| 2695 | 377 | 379 | 1.01 | 1.00 |
-| 775 | 1006 | 520 | 0.52 | 0.98 |
-| 2376 | 373 | 373 | 1.00 | 0.99 |
-| 57 | 424 | 418 | 0.99 | 1.01 |
-| 578 | 537 | 535 | 1.00 | 0.99 |
-| 225 | 266 | 268 | 1.01 | 0.99 |
-| 92935 | 562 | 785 | 1.40 | 1.00 |
-| 6673 | 976 | 438 | 0.45 | 0.99 |
-| 40440 | 434 | 450 | 1.04 | 1.02 |
-| 20819 | 493 | 389 | 0.79 | 1.01 |
-| 601×323 | 678 | 842 | 1.24 | 0.91 |
-| 1124×314 | 1265 | 731 | 0.58 | 1.24 |
-| 1230×1242 | 3380 | 2714 | 0.80 | 1.00 |
-| 1412×372 | 1897 | 1255 | 0.66 | 1.00 |
-| 70×45×80 | 768 | 618 | 0.80 | 1.00 |
-| 139×117×156 | 3334 | 3431 | 1.03 | 1.00 |
-| 124×38×100 | 1600 | 1593 | 1.00 | 1.00 |
+| `Float32x2` c2c | 0.85 | 0.79 | 0.32 (20819) | 0.99–1.01 |
+| `Float32x3` c2c | 0.81 | 0.71 | 0.26 (92935) | 0.99–1.24 |
+| `Float32x2` r2c | 0.90 | 0.84 | 0.34 (20819) | 0.91–1.06 |
 
-Geometric mean 0.90 (A/A 1.02). Where the cap changes the chains, radix 4 is up to 2.2 times as
-fast (6673, 775, 1412×372). 558, 601×323 and 1124×314 vary by 9–30 % between runs of
-the same code. 92935 (Bluestein of length 3·2¹⁶, passes ``[512, 384]``) is slower: its radix-4
-time is stable (about 785 µs in every round), its radix-16 time is not (444–569 µs in these
-rounds, 1118 µs in a separate process). The sizes the rule was found on (64³ to 256³, 2048²,
-4096², a `Float32` pair type; radix 16 / 8 / 4, 128³: 1.33 / 0.69 / 0.63 ms, 256³: 9.3 / 5.3 /
-5.0 ms, single runs) are not in this comparison. Radix 8 was between the two on 6673 and 1412×372
-and equal to radix 4 on 775 (a single process).
+Radix 4 is slower than 16 in two cases, outside their A/A band: 104 (1.05 in `Float32x2`, 1.09
+in `Float32x3`) and 139×117×156 (1.04 c2c, 1.03 r2c in `Float32x2`). Radix 8 had neither, and
+was slower than radix 4 wherever the chains differ. The errors are the same under all caps.
 
-**Not done.** The pass rules are those of `Float32`, measured on an M1 Max, with the workgroup
-memory counted in elements of the type. Other choices for these types, such as fewer passes for
-strided dimensions beyond the system level cache (256³ of a `Float32` double-word type on an
-M4 Max: one pass per dimension took 0.79 of the time of the plan's ``[16, 16]`` for the last
-dimension in a single run, not an A/B), are not measured. CUDA, and types whose arithmetic does
+**Plan time**, the second plan of a size (tables only, kernels compiled), `Float32` /
+`Float32x2` / `Float32x3`, ms: 128³ 0.1 / 0.2 / 0.2, 4096² 0.4 / 0.2 / 0.3, c2c 2²⁰ 0.2 / 0.4 /
+0.4, r2c 2²² 15 / 162 / 185, c2c 1000003 (Bluestein) 11 / 41 / 67. With one `BigFloat` `cispi`
+per entry (3 µs each) `Float32x2` took 8.1 s for r2c 2²² and 3.9 s for 1000003.
+
+**Speed** against `Float32` with these rules (M4 Max, back-to-back as above, ms): 64³ 0.018 /
+0.062, 128³ 0.125 / 0.599, 256³ 2.39 / 6.70, 160³ 0.348 / 3.78, 2048² 0.372 / 1.38, 4096² 1.79 /
+14.4, 2²⁰ 0.060 / 0.280: `Float32x2` takes 2.8 to 11 times as long.
+
+**Not done.** Other pass rules for these types (the `Float32` rules, measured on an M1 Max,
+decide the passes; 160³ and 4096², 11 and 8 times the time of `Float32`, are the cases to look
+at). Rader's algorithm for these types (an integer table). CUDA, and types whose arithmetic does
 not compile for a device, are not tested.
 
 ## Scope

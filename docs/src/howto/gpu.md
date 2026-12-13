@@ -121,21 +121,22 @@ p = FFTL.plan_fft(xd)
 yd = p * xd
 ```
 
-- **Accuracy.** The twiddle tables and the constants of the kernels are computed in `BigFloat`
-  (256 bits) when the plan is made and stored in the element type, so the error is that of the
-  type: about ``5 \cdot 10^{-15}`` with `Float32x2` and ``2 \cdot 10^{-22}`` with `Float32x3`
-  (relative 2-norm, complex transforms of 37 to 32768 points on an Apple M4 Max).
-- **Speed.** These types do several `Float32` operations per operation and move twice the
-  bytes: with `Float32x2` a transform took 2 to 3 times as long as in `Float32` (Apple M4 Max,
-  128³ to 4096² and 2²⁰ points). The local Stockham chains use radices up to 4: a value takes
-  several registers, and larger radices ran slower (see
+- **Accuracy.** The twiddle tables and the constants of the kernels are computed beyond
+  `Float64` when the plan is made, so the error is that of the type: with `Float32x2`
+  ``4 \cdot 10^{-15}`` to ``1.2 \cdot 10^{-14}``, with `Float32x3` about ``2 \cdot 10^{-22}``
+  (relative 2-norm, complex, real and real-to-real transforms, on an Apple M4 Max).
+- **Speed.** These types do several `Float32` operations per operation and move more bytes: with
+  `Float32x2` a transform took 2.8 to 11 times as long as in `Float32` (M4 Max, 64³ to 4096² and
+  2²⁰ points). Their local Stockham chains use radices up to 4 (see
   [Design decisions](@ref "GPU: other floating-point element types")).
-- **Requirements.** The type is isbits and its arithmetic (`+`, `-`, `*`, `muladd`) compiles
-  for the device; on Apple GPUs it must not use `Float64`. Conversions from `Float64` and
-  `BigFloat` run on the host only.
-- **Limits.** Prime lengths take Bluestein's algorithm (Rader's needs `Float32` or `Float64`).
-  On CUDA these plans use KernelAbstractions' launches instead of the raw kernels; this path
-  is not measured on CUDA.
+- **Plan time.** Comparable to `Float32` for grids; long lines take up to a few tenths of a
+  second (r2c of 2²²: 0.16 s).
+- **Requirements.** The type is isbits, converts from `BigFloat` (and, for the fast tables of
+  types of at most 106 bits, from `Float64`) on the host, and its arithmetic (`+`, `-`, `*`,
+  `muladd`) compiles for the device; on Apple GPUs it must not use `Float64`.
+- **Limits.** Lengths that take Rader's algorithm in `Float32` take Bluestein's. On CUDA these
+  plans use KernelAbstractions' launches instead of the raw kernels; this path is not measured
+  on CUDA.
 
 ## Making plans without a GPU array
 
