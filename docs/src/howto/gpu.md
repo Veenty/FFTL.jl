@@ -126,11 +126,27 @@ yd = p * xd
   ``4 \cdot 10^{-15}`` to ``1.2 \cdot 10^{-14}``, with `Float32x3` about ``2 \cdot 10^{-22}``
   (relative 2-norm, complex, real and real-to-real transforms, on an Apple M4 Max).
 - **Speed.** These types do several `Float32` operations per operation and move more bytes: with
-  `Float32x2` a transform took 2.1 to 5.4 times as long as in `Float32`, with `Float32x3` 5.6 to
+  `Float32x2` a transform took 2.1 to 5.4 times as long as in `Float32` (2.0 to 3.8 with limb
+  arithmetic, below), with `Float32x3` 5.6 to
   17 times (M4 Max, 64³ to 4096² and 2²⁰ points); there `Float32x2` was faster than the `Float64`
   transform on the CPU with all threads. Their local Stockham chains use radices up to 4 and no
   radix 9 (see
   [Design decisions](@ref "GPU: other floating-point element types")).
+- **Limb arithmetic.** A double-word type can opt in to faster kernels: the package that defines
+  or wraps it adds methods to [`FFTL.double_word`](@ref), [`FFTL.dw_limbs`](@ref) and
+  [`FFTL.dw_value`](@ref). The butterflies and twiddle products then compute on the two limbs,
+  keeping sums and products as unnormalized pairs and normalizing once per butterfly output,
+  instead of calling the type's own operations, which normalize after each one. FFTL does not
+  depend on MultiFloats.jl; for its `Float32x2` the methods are
+  ```julia
+  FFTL.double_word(::Type{MultiFloat{F,2}}) where {F<:Union{Float32,Float64}} = F
+  FFTL.dw_limbs(x::MultiFloat{F,2}) where {F} = x._limbs
+  FFTL.dw_value(::Type{MultiFloat{F,2}}, h::F, l::F) where {F} = MultiFloat{F,2}((h, l))
+  ```
+  On an Apple M4 Max complex transforms took 0.54 to 0.96 of the time with the type's own
+  arithmetic (0.36 to 0.96 on held-out sizes; 256³, bound by memory bandwidth, 0.96), and the
+  error grew from ``5`` – ``8 \cdot 10^{-15}`` to ``7 \cdot 10^{-15}`` – ``1.1 \cdot 10^{-14}``
+  (see [Design decisions](@ref "GPU: limb arithmetic for double-word types")).
 - **Plan time.** Comparable to `Float32` for grids; long lines take up to a few tenths of a
   second (r2c of 2²²: 0.16 s).
 - **Requirements.** The type is isbits, converts from `BigFloat` (and, for the fast tables of

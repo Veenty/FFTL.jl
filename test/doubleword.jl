@@ -45,5 +45,10 @@ Base.isnan(x::DW) = isnan(x.hi)
 Base.:(==)(x::DW, y::DW) = x.hi == y.hi && x.lo == y.lo
 Base.:<(x::DW, y::DW) = x.hi < y.hi || (x.hi == y.hi && x.lo < y.lo)
 
+# the double-word trait: the GPU kernels compute on the limbs (FFTL.double_word)
+FFTL.double_word(::Type{DW}) = Float64
+FFTL.dw_limbs(x::DW) = (x.hi, x.lo)
+FFTL.dw_value(::Type{DW}, hi::Float64, lo::Float64) = DW(hi, lo)
+
 dwbig(z::Complex{DW}) = Complex(BigFloat(real(z)), BigFloat(imag(z)))
 dwbig(r::DW) = BigFloat(r)

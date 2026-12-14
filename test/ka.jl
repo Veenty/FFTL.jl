@@ -214,15 +214,22 @@ literals(x) = Any[]
   setprecision(BigFloat, 128) do
     rdw(dims) = [DW(rand(BigFloat) - 0.5) for _ in CartesianIndices(dims)]
     # prime codelets (11, 13, 31), Bluestein in one pass (37, 101) and in several (4099), passes
-    for (dims, region) in (((64,), 1:1), ((11,), 1:1), ((13,), 1:1), ((31,), 1:1), ((1000,), 1:1), ((2^13,), 1:1),
+    # (124 = [4, 31]: a radix-31 stage next to another one takes DW's own operations, see
+    # LIMB_MAX_RADIX)
+    for (dims, region) in (((64,), 1:1), ((11,), 1:1), ((13,), 1:1), ((31,), 1:1), ((124,), 1:1), ((1000,), 1:1), ((2^13,), 1:1),
                            ((37,), 1:1), ((101,), 1:1), ((4099,), 1:1), ((12, 10), 1:2), ((16, 9, 5), 1:3),
                            ((8, 37), 2:2), ((6, 7, 8), 2:3))
       x = complex.(rdw(dims), rdw(dims))
-      p = FFTL.plan_ka(be, DW, dims, -1; region)
-      y = p * x; KernelAbstractions.synchronize(be)
-      @test relerr(dwbig.(y), FFTL.fft(dwbig.(x), region)) < dtol
-      z = inv(p) * y; KernelAbstractions.synchronize(be)
-      @test relerr(dwbig.(z), dwbig.(x)) < dtol
+      # limb arithmetic (DW implements FFTL.double_word) and DW's own operations
+      for limbs in (true, false)
+        p = FFTL.plan_ka(be, DW, dims, -1; region, limbs)
+        y = p * x; KernelAbstractions.synchronize(be)
+        @test relerr(dwbig.(y), FFTL.fft(dwbig.(x), region)) < dtol
+        z = FFTL.plan_ka(be, DW, dims, 1; region, limbs) * y; KernelAbstractions.synchronize(be)
+        @test relerr(dwbig.(z), prod(dims[d] for d in region) .* dwbig.(x)) < dtol
+      end
+      z = inv(FFTL.plan_ka(be, DW, dims, -1; region)) * x; KernelAbstractions.synchronize(be)
+      @test relerr(dwbig.(z), FFTL.ifft(dwbig.(x), region)) < dtol
     end
     for (dims, region) in (((1000,), 1:1), ((37,), 1:1), ((64,), 1:1), ((16, 30), 1:2), ((15, 8), 1:2))
       r = rdw(dims)
@@ -258,6 +265,13 @@ literals(x) = Any[]
   @test KAX.local_radices(45, false, g) == [3, 3, 5]
   @test KAX.local_radices(72) == [8, 9] && KAX.local_radices(160) == [16, 2, 5]   # native types unchanged
   @test KAX.ddtables(DW) && !KAX.ddtables(Float64) && !KAX.ddtables(BigFloat)
+  # the double-word trait: opt-in per type; limb arithmetic only for types that implement it
+  @test FFTL.double_word(DW) === Float64 && FFTL.double_word(Float64) === nothing && FFTL.double_word(BigFloat) === nothing
+  @test FFTL.dw_limbs(DW(1.0, 2.0^-60)) == (1.0, 2.0^-60) && FFTL.dw_value(DW, 1.0, 2.0^-60) == DW(1.0, 2.0^-60)
+  @test_throws ArgumentError FFTL.plan_ka(be, Float64, (8,), -1; limbs = true)
+  # a plan's kernels are named for their arithmetic: limb kernels by default for DW
+  limbnames(p) = [occursin("_limbs", string(st[1].f)) for st in p.steps]
+  @test all(limbnames(FFTL.plan_ka(be, DW, (64, 12), -1))) && !any(limbnames(FFTL.plan_ka(be, DW, (64, 12), -1; limbs = false)))
   # passes within the workgroup memory of larger values (24-byte complex values on 32 KB: 1365)
   l24 = KAX.Limits(1365, 1365, 1024, 48 << 20, 4)
   for e in 11:24

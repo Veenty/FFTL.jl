@@ -7,6 +7,41 @@
 @inline cconst(::Type{Complex{T}}, re, im) where {T} = Complex{T}(re, im)
 
 """
+    double_word(T)
+
+`F` if values of the floating-point type `T` are the unevaluated sum `hi + lo` of two values of
+the hardware type `F` (`Float32` or `Float64`) with `|lo| ≤ ulp(hi)/2`, else `nothing` (the
+default). Such double-word types, for example MultiFloats.jl's `Float32x2`, give about twice the
+precision of `F` on GPUs that lack a wider type. The package that defines or wraps the type opts
+in by adding methods to `double_word`, [`dw_limbs`](@ref) and [`dw_value`](@ref); FFTL does not
+depend on any such package.
+
+With these methods the GPU kernels ([`plan_ka`](@ref)) of `Complex{T}` compute on the limbs: sums
+and products keep an unnormalized pair (hi, lo) whose low limb collects the rounding errors, and
+the pair is normalized once per butterfly output. The operations of `T` are used only outside the
+butterflies (Bluestein's chirps, the hooks of real transforms) and in stages of radix 23 to 31
+that share a pass with other stages. Without these methods, the kernels compute with `T`'s own
+arithmetic.
+"""
+double_word(::Type) = nothing
+
+"""
+    dw_limbs(x)
+
+The limbs `(hi, lo)` of a value `x` of a double-word type `T` (see [`double_word`](@ref)): two
+values of `double_word(T)` with `hi + lo == x`.
+"""
+function dw_limbs end
+
+"""
+    dw_value(T, hi, lo)
+
+The value `hi + lo` of the double-word type `T` from its normalized limbs (`hi == hi + lo` in
+`double_word(T)`), without further rounding (see [`double_word`](@ref)).
+"""
+function dw_value end
+
+"""
     plan_ka(backend, T, dims, σ; region = 1:length(dims), gmax = 64, radices = nothing, buffers = true, lines = nothing)
 
 DFT plan (σ = -1 forward, +1 unnormalised backward) for arrays of size `dims` with element type
