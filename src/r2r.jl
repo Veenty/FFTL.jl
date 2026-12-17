@@ -938,7 +938,7 @@ Base.:*(p::R2RPlan{T,N}, x::StridedArray{T,N}) where {T,N} = mul!(Array{T,N}(und
 Base.:*(p::R2RPlan{T,N}, x::AbstractArray{<:Real,N}) where {T,N} =
   mul!(Array{T,N}(undef, p.sz), p, convert(Array{T,N}, x))
 
-inplace!(p::Union{R2RPlan{T},AbstractFFTs.ScaledPlan{<:Any,<:R2RPlan{T}}}, x::StridedArray{T}) where {T} = mul!(x, p, x)
+inplace!(p::Union{R2RPlan{T},AbstractFFTs.ScaledPlan{<:Any,<:R2RPlan{T}}}, x::StridedArray{T}, _) where {T} = mul!(x, p, x)
 
 # inverse kinds and the scaling of the unnormalised pair
 inverse_kind(k::R2RKind) = k == REDFT10 ? REDFT01 : k == REDFT01 ? REDFT10 :
@@ -1025,7 +1025,7 @@ function real_view(x::AbstractArray{Complex{T}}, ::Type{T}) where {T}
 end
 real_view(::AbstractArray, ::Type) = nothing
 Base.:*(q::ComplexR2RPlan{T}, x::AbstractArray{<:Number}) where {T} = mul!(similar(x, Complex{T}, q.sz), q, x)
-inplace!(q::ComplexR2RPlan{T}, x::StridedArray{Complex{T}}) where {T} = mul!(x, q, x)
+inplace!(q::ComplexR2RPlan{T}, x::StridedArray{Complex{T}}, _) where {T} = mul!(x, q, x)
 
 """
     dct(x, region = 1:ndims(x)), idct(x, region = 1:ndims(x))

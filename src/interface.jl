@@ -341,11 +341,16 @@ ifft(x::AbstractArray, region = 1:ndims(x)) = plan_ifft(x, region) * x
 
 A plan that applies `p` in place: `q * x` overwrites `x` and returns it, as FFTW.jl's in-place
 plans do. Returned by `plan_fft!`, `plan_bfft!`, `plan_ifft!`, `plan_dct!` and `plan_idct!`.
+
+A plan that cannot run with its output on its input (the GPU plans) writes an output array that
+`q` makes at its first call and reuses: as for the plans' own buffers, one in-place plan should
+not run on two tasks at once.
 """
 mutable struct InplacePlan{T,P<:AbstractFFTs.Plan{T}} <: AbstractFFTs.Plan{T}
   p::P
+  out::Any                      # the output array of `p` (plans that do not run in place), or nothing
   pinv::AbstractFFTs.Plan{T}
-  InplacePlan(p::AbstractFFTs.Plan{T}) where {T} = new{T,typeof(p)}(p)
+  InplacePlan(p::AbstractFFTs.Plan{T}) where {T} = new{T,typeof(p)}(p, nothing)
 end
 
 Base.size(q::InplacePlan) = size(q.p)
@@ -353,13 +358,23 @@ Base.ndims(q::InplacePlan) = ndims(q.p)
 AbstractFFTs.fftdims(q::InplacePlan) = AbstractFFTs.fftdims(q.p)
 AbstractFFTs.plan_inv(q::InplacePlan) = InplacePlan(inv(q.p))
 LinearAlgebra.mul!(y::AbstractArray, q::InplacePlan, x::AbstractArray) = mul!(y, q.p, x)
-Base.:*(q::InplacePlan, x::AbstractArray) = inplace!(q.p, x)
+Base.:*(q::InplacePlan, x::AbstractArray) = inplace!(q.p, x, q)
 Base.show(io::IO, q::InplacePlan) = (print(io, "in-place "); show(io, q.p))
 
 # The complex CPU plans may run with y === x: every pass loads a line before it stores it.
-# Other plans go through a temporary.
-inplace!(p::Union{FFTLPlan{T},AbstractFFTs.ScaledPlan{<:Any,<:FFTLPlan{T}}}, x::StridedArray{Complex{T}}) where {T} = mul!(x, p, x)
-inplace!(p::AbstractFFTs.Plan, x::AbstractArray) = copyto!(x, p * x)
+# Other plans write an output array, kept in the InplacePlan `q` for the next calls (on a GPU, a
+# new array per call costs more than the transform), and copy it back
+inplace!(p::Union{FFTLPlan{T},AbstractFFTs.ScaledPlan{<:Any,<:FFTLPlan{T}}}, x::StridedArray{Complex{T}}, _) where {T} = mul!(x, p, x)
+function inplace!(p::AbstractFFTs.Plan, x::AbstractArray, q)
+  y = q.out
+  if !(y isa typeof(x) && size(y) == size(x))
+    y = similar(x)
+    y isa typeof(x) || return copyto!(x, p * x)            # (an output of another type: as p * x does)
+    applicable(mul!, y, p, x) || return copyto!(x, p * x)
+    q.out = y
+  end
+  return copyto!(x, mul!(y, p, x))
+end
 
 """
     plan_fft!(x, region = 1:ndims(x); …), plan_bfft!, plan_ifft!
