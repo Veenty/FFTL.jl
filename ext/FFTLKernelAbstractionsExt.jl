@@ -33,6 +33,19 @@ retype(x::Float64, T) = T(x)
 retype(x::BigFloat, T) = T(x)
 retype(x, T) = x
 
+# The codelet statements on the limbs F of a double-word type (see Kernels.Limbs): BigFloat
+# constants as normalized pairs of F, the vector type VT as Complex{Limbs{F}}, and the rotations
+# fcadd270(zero(VT), x), fcadd90(zero(VT), x) as swaps instead of additions of zero.
+function limbs_code(ex::Expr, F)
+  if ex.head === :call && length(ex.args) == 3 && ex.args[1] in (:fcadd270, :fcadd90) && ex.args[2] == :(zero(VT))
+    return :($(ex.args[1] === :fcadd270 ? :rot270 : :rot90)($(limbs_code(ex.args[3], F))))
+  end
+  Expr(ex.head, (limbs_code(a, F) for a in ex.args)...)
+end
+limbs_code(x::BigFloat, F) = (h = F(x); :(Limbs{$F}($h, $(F(x - h)))))
+limbs_code(x::Symbol, F) = x === :VT ? :(Complex{Limbs{$F}}) : x
+limbs_code(x, F) = x
+
 # Element types: Float32 and Float64 (FFTL.FFTLFloat), and the other floating-point types of the
 # generic CPU path (FFTL.generic_float), such as double-word types built from Float32 that give
 # more than single precision on GPUs without Float64. For the latter the twiddle tables and the
@@ -40,6 +53,8 @@ retype(x, T) = x
 # that take Rader's algorithm take Bluestein's (Rader's table holds integers read with
 # unsafe_trunc), and CUDA runs them through KernelAbstractions' launches (the raw kernels compute
 # some twiddles on the device in T).
+# Double-word types that implement FFTL.double_word (hi + lo of two F) compute the butterflies and
+# twiddle products on their limbs (Kernels.Limbs, `limbs` in pass_kernel), not with T's operations.
 native(::Type{T}) where {T} = T <: FFTL.FFTLFloat
 function check_eltype(::Type{T}) where {T}
   native(T) && return T
@@ -56,7 +71,7 @@ type_precision(::Type{T}) where {T} = Int(precision(T))
 table_precision(::Type{T}) where {T} = max(256, type_precision(T) + 64)
 intables(f, ::Type{T}) where {T} = native(T) ? f() : setprecision(f, BigFloat, table_precision(T))
 
-# Error-free transformations of a sum, for the host tables (DD):
+# Error-free transformations of a sum, for the host tables (DD) and the kernels (Kernels.Limbs):
 # s + e == a + b exactly, s = fl(a + b). TwoSum (Møller, 1965; Knuth) for any a, b; FastTwoSum
 # (Dekker, 1971) for |a| ≥ |b|. Own implementations from the published algorithms.
 @inline two_sum(a, b) = (s = a + b; v = s - a; (s, (a - (s - v)) + (b - v)))
@@ -124,13 +139,53 @@ table(f, ::Type{T}) where {T} = intables(() -> map(z -> tovalue(T, z), f()), T)
 # Generated kernels live here: KernelAbstractions' macros and the codelet operations in scope.
 module Kernels
   using KernelAbstractions
+  import FFTL
   import FFTL: fcadd90, fcadd270, ccmul, cconst, itembase, loaditem, storeitem!
+  import ..two_sum, ..fast_two_sum
   # The raw CUDA kernels read their sources through Base.Experimental.Const (ld.global.nc): device
   # arrays, and arrays of other types that define a method for it. Other arrays are read as they
   # are. The check is resolved when the kernel compiles.
   @inline readonly(a) = hasmethod(Base.Experimental.Const, Tuple{typeof(a)}) ? Base.Experimental.Const(a) : a
   # padded layout (n1, pad): logical index l at l + pad ⌊l / n1⌋
   @inline padmap(l, n1, pad) = l + pad * (l ÷ n1)
+
+  # Limb arithmetic of double-word element types (FFTL.double_word(T) = F): a value in the kernel
+  # is an unnormalized pair (h, l) of F whose low limb collects the rounding errors. A sum is h1 + h2
+  # with an error-free two_sum, its error and l1 + l2 added to the low limb (8 operations); a
+  # product is h1·h2 with its FMA error and the cross terms h1·l2, l1·h2 in the low limb (4; l1·l2
+  # is dropped). The double-word sum of MultiFloats normalizes after every operation (20). Without
+  # normalization the low limb is not bounded by ulp(h)/2 but by a few units of 2^-p of the
+  # operands' magnitudes (p the precision of F); the errors stay of the order 2^-2p relative to the
+  # inputs of a butterfly, which is the measure of an FFT's error. Pairs are normalized
+  # (fast_two_sum) where they are stored as T, once per butterfly output: kept unnormalized from
+  # stage to stage in workgroup memory the low limbs grow, and with them the error (1.4 to 1.7
+  # times, for 2 to 4 % less time; see the design decisions).
+  struct Limbs{F} <: Real
+    h::F
+    l::F
+  end
+  @inline function Base.:+(a::Limbs{F}, b::Limbs{F}) where {F}
+    s, e = two_sum(a.h, b.h)
+    Limbs{F}(s, e + (a.l + b.l))
+  end
+  @inline Base.:-(a::Limbs{F}) where {F} = Limbs{F}(-a.h, -a.l)
+  @inline Base.:-(a::Limbs{F}, b::Limbs{F}) where {F} = a + (-b)
+  @inline function Base.:*(a::Limbs{F}, b::Limbs{F}) where {F}
+    p = a.h * b.h
+    Limbs{F}(p, fma(a.l, b.h, fma(a.h, b.l, fma(a.h, b.h, -p))))
+  end
+  @inline Base.muladd(a::Limbs{F}, b::Limbs{F}, c::Limbs{F}) where {F} = a * b + c
+  @inline Base.zero(::Type{Limbs{F}}) where {F} = Limbs{F}(zero(F), zero(F))
+  # complex values of T as pairs of limbs and back (normalized)
+  @inline limbs(::Type{F}, x) where {F} = ((h, l) = FFTL.dw_limbs(x); Limbs{F}(h, l))
+  @inline tolimbs(::Type{F}, z::Complex) where {F} = Complex(limbs(F, real(z)), limbs(F, imag(z)))
+  @inline tolimbs(::Type{F}, z::Complex{Limbs{F}}) where {F} = z
+  @inline fromlimbs(::Type{T}, x::Limbs) where {T} = FFTL.dw_value(T, fast_two_sum(x.h, x.l)...)
+  @inline fromlimbs(::Type{T}, z::Complex{<:Limbs}) where {T} = Complex(fromlimbs(T, real(z)), fromlimbs(T, imag(z)))
+  @inline fromlimbs(::Type{T}, z::Complex{T}) where {T} = z
+  # a rotation by ∓i (the codelets' fcadd270/fcadd90 with a zero first argument)
+  @inline rot270(z::Complex) = Complex(imag(z), -real(z))
+  @inline rot90(z::Complex) = Complex(-imag(z), real(z))
   # selected lines of a full array (LineMap, see line_layout): the compact index l splits into
   # one index per dimension group (count c, full size n, ranges (s1, l1), (s2, l2) zero-based);
   # each maps into its ranges, the full index is the sum over groups with the full strides
@@ -317,6 +372,12 @@ lradix(n) = n >= 512 ? 8 : 16
 const GENERIC_RMAX = 4
 lradix_max(::Type{T}) where {T} = native(T) ? 16 : GENERIC_RMAX
 const TWLEV = 3             # number of factor tables of W_N^t
+# Largest radix of a stage that computes on the limbs (Kernels.Limbs) in a chain of several
+# stages; above it (23, 29, 31) the stage uses the type's own arithmetic. Limb codelets of these
+# primes next to other stages made passes slower (M4 Max, Float32x2, times relative to the type's
+# arithmetic: 558 = [2, 3, 3, 31] 1.08, 124×38×100 1.29, 138×96×68 1.19, 966×1298 1.13), alone in a
+# chain faster (31³ 0.54, 1024×29 0.57, 2048×23 0.59); radix 19 and below gain in either place.
+const LIMB_MAX_RADIX = 19
 
 # Largest prime factor with a codelet in a kernel; lengths with larger ones use Bluestein's
 # algorithm.
@@ -422,7 +483,8 @@ local_twcount(n, rs) = sum((R - 1) * (L ÷ R) for (R, L) in zip(rs, accumulate(�
 #   needs G | E; with s > 1 the last pass takes G/2 columns at q and the same columns at s - q
 #   (q = 0 with s/2), which needs (G/2) | E.
 function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1, 0), pady = (1, 0), lim = LIM0, rhook = 0,
-                     pre = rhook > 0, post = rhook < 0, xreal = false, blue2 = false, ragged = false, rader = false, rpack = nothing, raw = false)
+                     pre = rhook > 0, post = rhook < 0, xreal = false, blue2 = false, ragged = false, rader = false, rpack = nothing, raw = false,
+                     limbs = false)
   rhook = abs(rhook)
   Lp = E * N ÷ R                       # lanes per batch item
   batchlanes = Lp == 1 && G > 1        # one-pass transforms with E = 1: lanes are batch items
@@ -434,7 +496,7 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
   # other kernel serves all B, which set only the number of workgroups: a plan for another B
   # reuses the kernel, and on CUDA its compiled function.
   Bk = ragged || blue2 || rader || rpack !== nothing || Nx > 0 || Ny > 0 ? B : 0
-  k, W, bytes = @lock PKERNELS_LOCK get!(PKERNELS, (R, G, σ, T, s, N, E, Bk, Nx, Ny, padx, pady, G * R > lim.nstat, lim.rmax, rhook, pre, post, xreal, blue2, ragged, rader, rpack, raw)) do
+  k, W, bytes = @lock PKERNELS_LOCK get!(PKERNELS, (R, G, σ, T, s, N, E, Bk, Nx, Ny, padx, pady, G * R > lim.nstat, lim.rmax, rhook, pre, post, xreal, blue2, ragged, rader, rpack, raw, limbs)) do
     # padded layouts (n1, pad): logical index L at L + pad ⌊L / n1⌋; a LineMap (padx/pady of a
     # plan over selected lines) maps through the same padmap
     PX = padx isa Tuple ? Int32.(padx) : (padx, nothing); PY = pady isa Tuple ? Int32.(pady) : (pady, nothing)
@@ -562,9 +624,15 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
     LI = E * hl
     xitem(o) = batchlanes ? :(itembase(x, $o, $(I(LI)))) : :xib
     yitem(o) = batchlanes ? :(itembase(y, $o, $(I(LI)))) : :yib
+    # limbs: the butterflies and twiddle products of a double-word T on its limbs F (see
+    # Kernels.Limbs); values enter the arithmetic through tolimbs and leave it, normalized, through
+    # fromlimbs when they are stored
+    LF = limbs ? FFTL.double_word(T) : nothing
+    tol(ex) = limbs ? :(tolimbs($LF, $ex)) : ex
+    froml(ex) = limbs ? :(fromlimbs($T, $ex)) : ex
     function twid(t)
-      f = [:(@inbounds tw[$(I(offw + 1 + (i << ebits))) + ((t >> $(I(i * ebits))) & $(I((1 << ebits) - 1)))]) for i in 0:TWLEV-1]
-      :(t = $t; v = ccmul(v, $(foldl((a, b) -> :(ccmul($a, $b)), f))))
+      f = [tol(:(@inbounds tw[$(I(offw + 1 + (i << ebits))) + ((t >> $(I(i * ebits))) & $(I((1 << ebits) - 1)))])) for i in 0:TWLEV-1]
+      :(t = $t; v = $(froml(:(ccmul($(tol(:v)), $(foldl((a, b) -> :(ccmul($a, $b)), f)))))))
     end
     lb(i) = :(buf[$i + one(Int32)])
     # c2r: element ii of the input Z of line `line`, from the half spectrum X (N + 1 per line)
@@ -707,25 +775,30 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
     # lane-major output: y[ybase + l + sp k], twiddle exponent k p s with p = b0 ÷ sp
     lanemajor_store(l, k) = Ny == 0 && crossing ? quote
       bl = b0 + $l; pl = bl ÷ $(I(sp)); ql = bl - pl * $(I(sp))
-      $(twiddle ? twid(:($k * pl * $(I(s)))) : nothing)
+      $(twiddle ? twid(:($k * pl * $(I(s)))) : :(v = $(froml(:v))))
       $(ystore(:(obase + ql + $(I(sp)) * ($(I(R)) * pl + $k))))
     end : Ny == 0 && ragged ? quote
       bl = $(lane(l)); ol = bl ÷ $(I(E)); el = bl - ol * $(I(E))
+      v = $(froml(:v))
       @inbounds y[$(yr(:(ol * $(I(E * N)) + el + $(I(E)) * $k))) + one(Int32)] = v
     end : Ny == 0 ? quote
       $(twiddle ? twid(:($k * pss)) : nothing)
+      $(twiddle ? nothing : :(v = $(froml(:v))))
       $(ystore(:(ybase + $l + $(I(sp)) * $k)))
     end : rader ? quote
+      v = $(froml(:v))
       rb = $(rbase(l))
       @inbounds y[$(yr(:(rb + $(I(E)) * $(rpout(k))))) + one(Int32)] = v + x[$(xr(:rb)) + one(Int32)]
     end : ragged ? quote
       # line bl = e + E o: element k of line o
+      v = $(froml(:v))
       bl = $(lane(l)); ol = bl ÷ $(I(E)); el = bl - ol * $(I(E))
       if $k < $(I(Ny))
         @inbounds y[$(yr(:(ol * $(I(E * Ny)) + el + $(I(E)) * $k))) + one(Int32)] = ccmul(v, $(blue2 ? :cin : :cout)[$k + one(Int32)])
       end
     end : quote
       # m = 1: lane b0 + l = e + E q, element q + s k along the dimension
+      v = $(froml(:v))
       bl = b0 + $l; ql = bl ÷ $(I(E)); el = bl - ql * $(I(E)); ii = ql + $(I(s)) * $k
       if ii < $(I(Ny))
         @inbounds y[padmap(yob + el + $(I(E)) * ii, $(PY[1]), $(PY[2])) + one(Int32)] = ccmul(v, $(blue2 ? :cin : :cout)[ii + one(Int32)])
@@ -798,7 +871,10 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
       # the last round may run past nb: compute a clamped butterfly, skip its stores
       guard(c, ex) = W * (c + 1) > nb ? :(if tid + $(I(W * c)) < $(I(nb)); $ex; end) : ex
       stmts, a, X = intables(() -> FFTL.codelet(r, σc, native(T) ? Float64 : BigFloat), T)
-      stmts = [retype(e, T) for e in stmts]
+      sl = limbs && (r <= LIMB_MAX_RADIX || length(rs) == 1)   # this stage on the limbs
+      stol(ex) = sl ? tol(ex) : ex
+      sfroml(ex) = sl ? froml(ex) : ex
+      stmts = sl ? [limbs_code(e, LF) for e in stmts] : [retype(e, T) for e in stmts]
       for c in 0:cnt-1
         pc = Symbol("p_", c); qc = Symbol("q_", c)
         gc = W * (c + 1) > nb ? :(min(tid + $(I(W * c)), $(I(nb - 1)))) : :(tid + $(I(W * c)))
@@ -856,7 +932,7 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
                   $(Nx >= N ? :(ccmul($(bload(:(xob + el), I(E), :ii)), cin[ii + one(Int32)])) :
                     :(ii < $(I(Nx)) ? ccmul($(bload(:(xob + el), I(E), :ii)), cin[ii + one(Int32)]) : zero(VT)))
                 end
-          push!(body, :($(rename(a[j], c)) = @inbounds $src))
+          push!(body, :($(rename(a[j], c)) = $(stol(:(@inbounds $src)))))
         end
         append!(body, [rename(e, c) for e in stmts])
       end
@@ -875,8 +951,8 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
               $(lanemajor_store(:l, :kel))
             end)
           else
-            twv = :(@inbounds tw[$(I(off + 1)) + $(I(r - 1)) * $pc + $(I(k - 1))])
-            val = (clast || k == 0) ? v : :(ccmul($v, $(ci == 2 ? :(conj($twv)) : twv)))
+            twv = stol(:(@inbounds tw[$(I(off + 1)) + $(I(r - 1)) * $pc + $(I(k - 1))]))
+            val = sfroml((clast || k == 0) ? v : :(ccmul($v, $(ci == 2 ? :(conj($twv)) : twv))))
             push!(stores, :(@inbounds $(lb(:(o + $(I(k * st))))) = $val))
           end
         end
@@ -1030,7 +1106,7 @@ function pass_kernel(R, G, σ, T, s, N, E = 1, B = 1; Nx = 0, Ny = 0, padx = (1,
     # workgroups at most: those of B, or of the largest arrays (below 2^31 elements, G R per workgroup)
     ngmax = Bk > 0 ? ngroups : typemax(Int32) ÷ (G * R)
     name = Symbol(crossing ? "ka_passx_" : "ka_pass_", R, "_", join(rs, "x"), "_G", G, "_s", s, "_N", N, "_E", E, Bk > 0 ? "_B$Bk" : "", "_",
-                  σ < 0 ? "f" : "b", "_", T, "_x", Nx, "_y", Ny, padx isa Tuple ? (padx[2] > 0 ? "_px$(padx[1])x$(padx[2])" : "") : "_lx$(string(hash(padx), base = 36))",
+                  σ < 0 ? "f" : "b", "_", T, limbs ? "_limbs" : "", "_x", Nx, "_y", Ny, padx isa Tuple ? (padx[2] > 0 ? "_px$(padx[1])x$(padx[2])" : "") : "_lx$(string(hash(padx), base = 36))",
                   pady isa Tuple ? (pady[2] > 0 ? "_py$(pady[1])x$(pady[2])" : "") : "_ly$(string(hash(pady), base = 36))",
                   dyn ? "_dyn" : "", rhook == 0 ? "" : string("_h", rhook, rpre ? "p" : "", rpost ? "q" : ""), xreal ? "_xr" : "", blue2 ? "_b2" : "", ragged ? "_rg" : "", rader ? "_rd" : "", pk === nothing ? "" : "_$(pk)S$(PS)L$(PL)")
     idxpre = quote
@@ -1366,9 +1442,11 @@ plan_gmax(backend, dims) =
 function KAPlan(backend, ::Type{T}, dims::NTuple{D,Int}, σ; region = 1:D, radices = nothing, gmax = plan_gmax(backend, dims), rhook = 0, rtab = nothing, xreal = false, blueG = nothing, rpack = nothing,
                 buffers = true, lines = nothing,
                 lim = device_limits(backend, T),   # override: hardware limits (rule tuning)
+                limbs = FFTL.double_word(T) !== nothing,   # override: limb arithmetic of double-word types (A/B)
                 pad = default_pad(dims, region, T, device_profile(backend), lim)) where {T,D}
   region = FFTL.normregion(region, D)
   all(>=(1), dims) || throw(ArgumentError("array size must be positive"))
+  limbs && FFTL.double_word(T) === nothing && throw(ArgumentError("limbs = true needs a double-word type (FFTL.double_word), got $T"))
   # selected lines: the passes run on the compact array (the other dimensions cut to their
   # selected counts); the first pass reads x and the last writes y through the line map
   fulldims = dims; lm = nothing
@@ -1544,7 +1622,8 @@ function KAPlan(backend, ::Type{T}, dims::NTuple{D,Int}, σ; region = 1:D, radic
                                       pady = i == length(specs) && lm !== nothing ? lm : lay(padded[i]), lim = lim,
                                       rhook = get(sp, :rh, 0), pre = get(sp, :pre, get(sp, :rh, 0) == 1),
                                       post = get(sp, :post, get(sp, :rh, 0) == -1), xreal = get(sp, :xreal, false),
-                                      blue2 = get(sp, :blue2, false), ragged = get(sp, :ragged, false), rader = get(sp, :rader, false), rpack = get(sp, :rpack, nothing), raw)
+                                      blue2 = get(sp, :blue2, false), ragged = get(sp, :ragged, false), rader = get(sp, :rader, false), rpack = get(sp, :rpack, nothing), raw,
+                                      limbs)
     t = pass_twiddles(T, sp.R, sp.σ, sp.M, get(sp, :blue2, false), lim.rmax)
     # packed DCT-II/DST-II: the post twiddles exp(-iπk/(2n)) behind the pass twiddles
     if get(sp, :rpack, nothing) !== nothing

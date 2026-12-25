@@ -1,5 +1,19 @@
 # News
 
+## Unreleased
+
+- Double-word types can opt in to faster GPU kernels through a trait: `FFTL.double_word(T)`,
+  `FFTL.dw_limbs` and `FFTL.dw_value`. FFTL depends on no double-word package. For such types, the
+  butterflies and twiddle products compute on the limbs: sums and products are kept as
+  unnormalized pairs, which are normalized once per butterfly output. MultiFloats.jl's
+  `Float32x2` and `Float64x2` get the trait methods from the package extension
+  `FFTLMultiFloatsExt`, which is loaded with MultiFloats. With `Float32x2` on an Apple M4 Max,
+  complex transforms took 0.53 to 0.82 of the time (64³ to 4096², 2²⁰), and 0.96 at 256³, where
+  memory bandwidth bounds them. On held-out sizes they took 0.65 of the time (geometric mean, 0.36
+  to 1.23); one of 26 sizes, 23×198×188, was slower. The max-norm error grew from 2e-15–1.5e-14 to
+  3.6e-15–2e-14. Stages of radix 23 to 31 in chains of several stages keep the type's own
+  arithmetic.
+
 ## 0.3.6
 
 - GPU plans take floating-point element types other than `Float32` and `Float64`. This holds

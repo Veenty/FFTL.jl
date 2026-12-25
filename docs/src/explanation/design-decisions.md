@@ -793,6 +793,163 @@ slower. With radix 4, 104 took 1.05 (`Float32x2`) and 1.09 (`Float32x3`) times a
 other split, workgroup size or layout was faster. Bluestein in one kernel keeps the `Float32`
 chains. These types have no Rader kernel. CUDA, ROCm and oneAPI are not tested.
 
+## GPU: limb arithmetic for double-word types
+
+**Decision (2026-12-14).** A double-word type opts in through a trait: `FFTL.double_word(T)`
+returns the limb type `F` (`nothing` by default), and `FFTL.dw_limbs(x)` and
+`FFTL.dw_value(T, hi, lo)` take a value apart and put it together. FFTL contains no double-word
+type and depends on no package that has one. For MultiFloats.jl's two-limb types (`Float32x2`,
+`Float64x2`) FFTL has a package extension, `FFTLMultiFloatsExt`, so that no user defines FFTL's
+methods for another package's type; it reads the limbs from MultiFloats' field `_limbs`, which
+MultiFloats does not document, and the tests check the round trip. Other double-word types add
+the three methods where they are defined. For such types:
+
+- **The butterflies and twiddle products compute on the limbs** (`Kernels.Limbs`, an
+  internal pair type of the kernels, not an element type). A sum is the error-free `two_sum` of
+  the high limbs, with its error and the sum of the low limbs added to the low limb (8 `F`
+  operations); a product is the high product with its FMA error and the two cross terms in the
+  low limb (4 operations, the product of the low limbs is dropped). The pair is not normalized
+  between operations. The type's own operations (MultiFloats: 20 for a sum) normalize after each.
+- **Normalization once per butterfly output**: each value stored to workgroup or global memory
+  goes through `fast_two_sum` and `dw_value`.
+- **Twiddles and codelet constants as before**: double-word values rounded from the
+  double-`Float64` tables (within a few units of ``2^{-106}``), read through `dw_limbs`; the
+  codelet constants are pairs of `F` from the `BigFloat` literals.
+- **Radices above 19 in a chain of several stages** (23, 29, 31) keep the type's operations for
+  that stage (`LIMB_MAX_RADIX`); a chain of one stage computes on the limbs whatever its radix.
+- **Everything else unchanged**: the pass, radix and workgroup rules of these types; the hooks
+  of real transforms and Bluestein's chirps use the type's operations; types without the trait
+  (`Float32x3`) and `Float32`, `Float64` run the same kernels as before. The internal keyword
+  `limbs = false` of `KAPlan` (reachable through `plan_ka`, not part of the documented interface)
+  turns the limb arithmetic off (for A/B measurements).
+
+**Why.** A `Float32x2` butterfly with the type's operations spends most of its instructions on
+normalizations that an FFT does not need: its error is measured against the norm of the input,
+and an unnormalized pair whose low limb holds a few units of ``2^{-24}`` of the operands keeps
+errors of order ``2^{-48}`` of them. The limb arithmetic lives in FFTL's kernels, and the type
+in the package that owns it: FFTL stays free of a dependency on any multi-word package, and any
+double-word type, of `Float32` or `Float64` limbs, can opt in.
+
+**Measurements** on the Apple M4 Max GPU (Metal), `Float32x2` (MultiFloats.jl through
+`FFTLMultiFloatsExt`), complex forward transforms, the protocol of
+[Performance](@ref "Benchmark protocol"): one process per variant, four rounds, the order of the
+processes rotated from round to round and reversed every other round, the median over the rounds.
+In a process each size runs for one second (sustained load, full GPU clock), then seven samples of
+back-to-back transforms with one synchronisation (about 30 ms each, the time per transform), and
+the median of the samples. Variants: the limb arithmetic and the type's own operations (the trait
+switched off for `Float32x2` in that process), each twice (A/A); `Float32`; and the `Float64`
+transforms of FFTL and of FFTW (`MEASURE`) on the CPU with 16 threads. Each size is checked against
+the `Float64` transform of FFTW (max-norm). GPU otherwise idle; another process kept one CPU core
+busy (load average 2.8 to 3.8 outside the CPU variants).
+
+| size | before, ms | after, ms | after / before | A/A (before, after) |
+|---|---|---|---|---|
+| 64³ | 0.0612 | 0.0426 | 0.70 | 1.01, 1.00 |
+| 96³ | 0.230 | 0.153 | 0.67 | 1.02, 1.01 |
+| 128³ | 0.539 | 0.400 | 0.74 | 1.06, 1.02 |
+| 160³ | 1.449 | 1.183 | 0.82 | 1.01, 1.01 |
+| 180³ | 2.388 | 1.723 | 0.72 | 1.00, 1.00 |
+| 256³ | 5.00 | 4.82 | 0.96 | 1.00, 0.98 |
+| 270² | 0.0369 | 0.0217 | 0.59 | 1.00, 1.00 |
+| 540² | 0.114 | 0.069 | 0.61 | 1.00, 1.00 |
+| 1080² | 0.449 | 0.262 | 0.58 | 1.00, 1.00 |
+| 1458² | 0.701 | 0.447 | 0.64 | 1.00, 1.00 |
+| 1620² | 1.110 | 0.689 | 0.62 | 0.99, 1.00 |
+| 2048² | 1.374 | 0.972 | 0.71 | 0.99, 1.00 |
+| 2160² | 1.894 | 1.356 | 0.72 | 1.00, 0.99 |
+| 3080² | 6.02 | 3.21 | 0.53 | 1.00, 1.01 |
+| 3200² | 4.32 | 3.11 | 0.72 | 1.01, 1.02 |
+| 4096² | 6.03 | 4.83 | 0.80 | 1.00, 1.00 |
+| 2²⁰ | 0.277 | 0.170 | 0.61 | 1.01, 1.02 |
+
+Geometric mean 0.68 (0.53 to 0.96; A/A 0.98 to 1.06). 256³ is bound by memory bandwidth. Against
+`Float32` `Float32x2` now takes 2.0 (256³) to 4.0 (1080²) times as long. The `Float64` transforms
+on the CPU (FFTL / FFTW, ms): 64³ 0.157 / 0.292, 128³ 1.08 / 1.86, 256³ 9.79 / 15.3, 1620² 1.48 /
+2.12, 2048² 2.77 / 3.46, 3200² 6.87 / 8.50, 4096² 11.95 / 15.86, 2²⁰ 0.81 / 1.47; `Float32x2` on the
+GPU takes 0.21 (2²⁰) to 0.56 (180³, 3080²) of FFTL's time on the CPU.
+
+Held-out sizes, drawn before this run (seed 20261217, 26 sizes, the rules of
+`bench/harness/make_heldout.jl` with the ranges of this decision: 1-D lengths log-uniform from 16
+to 2²¹, smooth or with a prime factor above 31; 2-D up to 3000, 3-D up to 200; sizes of the table
+above and of the tuning runs below excluded). Ratio after / before, geometric mean (range), A/A of
+both variants:
+
+| set | after / before | A/A |
+|---|---|---|
+| complex, held-out draw 20261217 (26 sizes) | 0.65 (0.36–1.23) | 0.96–1.04 |
+| r2c 2048², 1620², 1458², 128³, 2²⁰, 1230×1242, 6673, 139×117×156 | 0.66 (0.52–0.77) | 0.96–1.07 |
+
+25 of the 26 held-out sizes are faster (140: 0.36, 136×126×98: 0.49). One is slower, outside the
+A/A band: 23×198×188, 1.23 (1.62 against 1.32 ms; all eight runs of each variant within 3 %). Its
+first dimension is one radix-23 stage, which computes on the limbs because it is alone in its
+chain (`LIMB_MAX_RADIX` applies to chains of several stages), as 29×58 (1.08) in the tuning runs.
+
+Max-norm error against `Float64` FFTW: table sizes ``6.8 \cdot 10^{-15}`` – ``1.0 \cdot 10^{-14}``
+before, ``8.2 \cdot 10^{-15}`` – ``1.4 \cdot 10^{-14}`` after; held-out ``2.0 \cdot 10^{-15}`` –
+``1.5 \cdot 10^{-14}`` before, ``3.6 \cdot 10^{-15}`` – ``2.0 \cdot 10^{-14}`` after. Per size the
+error grows by 0.99 to 2.8 times, most for short lengths, whose error before is the smallest (20:
+``2.5`` to ``6.9 \cdot 10^{-15}``; 140: ``4.3`` to ``9.8 \cdot 10^{-15}``).
+
+**Tuning runs.** `LIMB_MAX_RADIX` and the alternatives below were decided with interleaved rounds
+in one process (each round one sample per variant in rotated order, median of 9 rounds, A/A within
+3 %), on `bench/harness/heldout.txt` (23 sizes) and a draw by the rules above (seed 20261214, 26
+sizes): after / before 0.64 (0.45–0.89) and 0.70 (0.48–0.96). With the limb arithmetic in every
+stage, 558, 775, 1412×372 and 124×38×100 (a radix-31 stage next to others) took 1.06 to 1.29 times
+as long; with radix up to 23, 966×1298 and 138×96×68 (a radix-23 stage next to radix 2 and 3) took
+1.13 and 1.19 times as long, and 46³ 1.24, 1288×700 1.10. With radix up to 19 these take 0.66 to
+0.92, and only 1472 = [4, 4, 4, 23] loses part of its gain (0.86 instead of 0.66). Outside the sets,
+29×58 (a radix-29 pass alone along dimension 1, 1 682 values) took 1.08. Per pass (2048², 1620²,
+1458², 2²⁰, 128³), passes of up to 16 points per lane run at 500–620 GB/s, at the bandwidth
+`Float32` reaches; long passes (1024 to 2048 points in one workgroup) at 300–430 GB/s. Counted from
+the code (not measured), these do about 30 `Float32` operations per element and bit of length,
+about 4.4 · 10¹² per second for 2048²: they are bound by arithmetic and, likely, occupancy (a
+2048-point `Float32x2` workgroup fills the 32 KB of workgroup memory).
+
+Accuracy, relative 2-norm against FFTL's generic `Float64x4` transform of the same `Float32x2`
+input, forward / backward (the max-norm error is at most 1.4 times larger):
+
+| size | before | after |
+|---|---|---|
+| 1000, 1620, 4096, 2¹⁶ | ``5.1`` – ``6.2 \cdot 10^{-15}`` | ``6.9`` – ``8.3 \cdot 10^{-15}`` |
+| 101 (Bluestein) | ``7.9 \cdot 10^{-15}`` | ``8.8 \cdot 10^{-15}`` |
+| 270², 512², 1620² | ``5.9`` – ``8.0 \cdot 10^{-15}`` | ``7.8 \cdot 10^{-15}`` – ``1.12 \cdot 10^{-14}`` |
+| 64³, 96³, 60×45×30 | ``5.6`` – ``6.5 \cdot 10^{-15}`` | ``7.4`` – ``8.8 \cdot 10^{-15}`` |
+
+In this measure the error grows by a factor of 1.1 to 1.4 (the max-norm errors of the held-out
+sizes above, up to 2.8 for short lengths). On the CPU backend, the forward errors of `Float64x2`
+are ``1.2`` – ``6.0 \cdot 10^{-32}`` with limb arithmetic and ``0.7`` – ``4.3 \cdot 10^{-32}``
+with the type's own operations (max-norm against `BigFloat`, the 14 complex sizes of the tests).
+
+**Alternatives measured and not taken** (tuning runs as above, A/A within 1 %):
+
+- *Normalizing only at the global stores* (raw pairs in workgroup memory between the stages of
+  a pass): 0.96 to 0.98 of the time, but 1.4 to 1.7 times the error (4096: ``1.06 \cdot 10^{-14}``
+  instead of ``7.1 \cdot 10^{-15}``; 512²: ``1.28 \cdot 10^{-14}`` instead of ``7.8 \cdot 10^{-15}``).
+  Without normalization the low limbs grow from stage to stage, and so do their rounding errors.
+- *Fewer twiddle factor tables* (one or two instead of three, fewer products per twiddle):
+  0.97 to 1.08 of the time, mixed; the error 0.9 to 1.0 times.
+- *A larger radix* for the power-of-two part (8 or 16 instead of 4): 1.0 to 1.6 times the time;
+  *radix 9*: 1.03 to 1.11; *without the radix-2 rule for 5-smooth lengths*: 0.99 to 1.04. The
+  rules of the previous section stay.
+- *More threads per workgroup* (``W = ⌈G R / r_{min}⌉`` instead of ``r_{max}``): 0.86 and 0.90
+  for the chains [4, 3, 3, 3] and [4, 3, 3, 3, 3, 5] (1620²), 1.13 to 1.84 for others (chains
+  with radix 2, 2048², 128³, 1458²). No rule separated the two groups.
+
+**Twiddle precision.** The twiddles need the full precision of the type. Rounding every table
+entry of a plan to ``p`` bits gave (4096, 512², 1620): as built ``7.1`` – ``7.8 \cdot 10^{-15}``,
+48 bits ``7.7`` – ``8.2 \cdot 10^{-15}``, 46 bits ``1.3`` – ``1.5 \cdot 10^{-14}``, 44 bits
+``3.8`` – ``5.2 \cdot 10^{-14}``, 40 bits ``5.7`` – ``7.9 \cdot 10^{-13}``, 24 bits (the high limb
+alone) ``4`` – ``7 \cdot 10^{-8}``. The product keeps both cross terms of the twiddle's limbs.
+
+**Not done.** Passes beyond 2048 points per workgroup: 3200² and 4096² take two passes per
+dimension, where `Float32` takes one for the first. Exchanging the high and the low limbs in
+two rounds through workgroup memory would fit 4096 values. Thread counts per chain (above). Limb
+arithmetic in the hooks of real transforms and in Bluestein's chirp products. A rule for chains of
+one stage of radix 23 to 31 along a short first dimension (23×198×188: 1.23, 29×58: 1.08), which
+two sizes do not decide; 31³, 1024×29 and 2048×23 gained (0.54 to 0.59 in the tuning runs). CUDA is
+not measured.
+
+
 ## GPU: in-place plans keep their output array
 
 **Decision (2026-12-17).** `InplacePlan` of a GPU plan (KernelAbstractions: `KAPlan`, `KAR2RPlan`

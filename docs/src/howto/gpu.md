@@ -125,14 +125,30 @@ yd = p * xd
 ```
 
 - **Accuracy.** The twiddle tables and the constants of the kernels are computed beyond
-  `Float64` when the plan is made, so the error is that of the type: with `Float32x2`
-  ``3.6 \cdot 10^{-15}`` to ``1.2 \cdot 10^{-14}``, with `Float32x3` about ``2 \cdot 10^{-22}``
-  (relative 2-norm, complex, real and real-to-real transforms, on an Apple M4 Max).
+  `Float64` when the plan is made, so the error is that of the type. With `Float32x2` it is
+  ``3.6 \cdot 10^{-15}`` to ``1.2 \cdot 10^{-14}`` with the type's own arithmetic, and
+  ``7 \cdot 10^{-15}`` to ``1.1 \cdot 10^{-14}`` with limb arithmetic (the default with
+  MultiFloats, see below). With `Float32x3` it is about ``2 \cdot 10^{-22}`` (relative 2-norm,
+  complex, real and real-to-real transforms, on an Apple M4 Max).
 - **Speed.** These types do several `Float32` operations per operation and move more bytes: with
-  `Float32x2` a transform took 2.1 to 5.4 times as long as in `Float32`, with `Float32x3` 5.6 to
-  17 times (M4 Max, 64³ to 4096² and 2²⁰ points). At these sizes, `Float32x2` on the GPU was
+  `Float32x2` a transform took 2.1 to 5.4 times as long as in `Float32` (2.0 to 4.0 times with
+  limb arithmetic, see below), with `Float32x3` 5.6 to 17 times (M4 Max, 64³ to 4096² and 2²⁰
+  points). At these sizes, `Float32x2` on the GPU was
   faster than the `Float64` transform on all CPU threads of the same machine. Their local
   Stockham chains use radices up to 4 and no radix 9 (see [Design decisions](@ref "GPU: other floating-point element types")).
+- **Limb arithmetic.** Double-word types run faster kernels. The butterflies and twiddle
+  products compute on the two limbs directly: sums and products are kept as unnormalized pairs,
+  and each butterfly output is normalized once. The type's own operations normalize after every
+  operation instead. MultiFloats.jl's `Float32x2` and `Float64x2` use the limb arithmetic as soon
+  as MultiFloats is loaded, through a package extension of FFTL; FFTL does not depend on
+  MultiFloats. Another double-word type opts in where it is defined, with methods of
+  [`FFTL.double_word`](@ref), [`FFTL.dw_limbs`](@ref) and [`FFTL.dw_value`](@ref).
+  On an Apple M4 Max, complex transforms took 0.53 to 0.96 of the time that they took with the
+  type's own arithmetic, and 0.65 of it on held-out sizes (geometric mean; one of 26 sizes was
+  slower, at 1.23). The ratio was highest, 0.96, at 256³, where memory bandwidth bounds the
+  transform. The max-norm error grew from ``2 \cdot 10^{-15}`` – ``1.5 \cdot 10^{-14}`` to
+  ``3.6 \cdot 10^{-15}`` – ``2 \cdot 10^{-14}`` (see
+  [Design decisions](@ref "GPU: limb arithmetic for double-word types")).
 - **Plan time.** Comparable to `Float32` for grids; long lines take up to a few tenths of a
   second (r2c of 2²²: 0.16 s).
 - **Requirements.** The type is isbits, has a method of `precision` and converts from
